@@ -22,6 +22,10 @@ app = FastAPI(title="Northstar Market Terminal")
 def home():
     return FileResponse(ROOT / "index.html", media_type="text/html; charset=utf-8")
 
+@app.get("/logo.svg")
+def logo():
+    return FileResponse(ROOT / "logo.svg", media_type="image/svg+xml")
+
 @app.get("/api/config")
 def config():
     key, model = core.load_settings()
@@ -56,7 +60,11 @@ def indices(request: Request):
 
 @app.get("/api/economic-calendar")
 def economic_calendar(request: Request):
-    return core.get_economic_calendar(force=request.query_params.get("refresh") == "1")
+    payload = core.get_economic_calendar(force=request.query_params.get("refresh") == "1")
+    payload["indicators"] = core.get_latest_macro_indicators(force=request.query_params.get("refresh") == "1")
+    ticker = request.query_params.get("symbol", "").split(":")[-1].upper()
+    payload["ticker_impact"] = core.macro_ticker_context(ticker, payload["indicators"].get("items", []))
+    return payload
 
 @app.get("/api/market")
 def market(symbol: str = ""):

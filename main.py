@@ -5,6 +5,8 @@ import math
 import os
 import re
 import sqlite3
+import csv
+import io
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -986,6 +988,7 @@ def build_entry_exit_answer(snapshot):
 BRIEFING_CACHE = {"expires": 0, "payload": None}
 INDEX_CACHE = {"expires": 0, "payload": None}
 ECON_CACHE = {"expires": 0, "payload": None}
+MACRO_CACHE = {"expires": 0, "payload": None}
 
 
 def get_index_overview(force=False):
@@ -1141,6 +1144,97 @@ def get_economic_calendar(force=False):
                "updated_at": datetime.now(timezone.utc).isoformat(), "errors": errors}
     ECON_CACHE.update({"expires": now + 3600, "payload": payload})
     return payload
+
+
+def get_latest_macro_indicators(force=False):
+    now = datetime.now(timezone.utc).timestamp()
+    if not force and MACRO_CACHE["payload"] and now < MACRO_CACHE["expires"]:
+        return MACRO_CACHE["payload"]
+    series = ["CPIAUCNS", "UNRATE", "PAYEMS", "A191RL1Q225SBEA"]
+    query = urlencode({"id": ",".join(series), "cosd": "2023-01-01"})
+    url = "https://fred.stlouisfed.org/graph/fredgraph.csv?" + query
+    try:
+        request = Request(url, headers={"User-Agent": "TobingviewMarketTerminal/1.0", "Accept": "text/csv"})
+        with urlopen(request, timeout=8) as response:
+            reader = csv.DictReader(io.StringIO(response.read(1_000_000).decode("utf-8-sig", errors="replace")))
+        rows = {key: [] for key in series}
+        for row in reader:
+            period = row.get("observation_date") or row.get("DATE") or ""
+            for key in series:
+                try:
+                    value = float(row.get(key, ""))
+                except (TypeError, ValueError):
+                    continue
+                rows[key].append({"period": period, "value": value})
+
+        indicators = []
+        cpi = rows["CPIAUCNS"]
+        cpi_index = {item["period"][:7]: item["value"] for item in cpi}
+        cpi_changes = []
+        for item in cpi:
+            period = item["period"][:7]
+            try:
+                year, month = (int(part) for part in period.split("-"))
+                prior_key = f"{year - 1:04d}-{month:02d}"
+                prior = cpi_index[prior_key]
+                cpi_changes.append({"period": period, "value": (item["value"] / prior - 1) * 100})
+            except (ValueError, KeyError, ZeroDivisionError):
+                continue
+        if cpi_changes:
+            current = cpi_changes[-1]
+            previous = cpi_changes[-2]["value"] if len(cpi_changes) > 1 else None
+            indicators.append({"id": "inflation", "label": "CPI tahunan", "value": safe_number(current["value"], 2),
+                               "previous": safe_number(previous, 2), "unit": "% YoY", "period": current["period"],
+                               "category": "inflation", "source": "BLS via FRED",
+                               "url": "https://fred.stlouisfed.org/series/CPIAUCNS"})
+
+        for key, label, unit, category, source, source_url in [
+            ("UNRATE", "Pengangguran", "%", "labor", "BLS via FRED", "https://fred.stlouisfed.org/series/UNRATE"),
+            ("A191RL1Q225SBEA", "GDP riil", "% SAAR", "gdp", "BEA via FRED", "https://fred.stlouisfed.org/series/A191RL1Q225SBEA"),
+        ]:
+            values = rows[key]
+            if values:
+                indicators.append({"id": key, "label": label, "value": safe_number(values[-1]["value"], 2),
+                                   "previous": safe_number(values[-2]["value"], 2) if len(values) > 1 else None,
+                                   "unit": unit, "period": values[-1]["period"], "category": category,
+                                   "source": source, "url": source_url})
+
+        payroll = rows["PAYEMS"]
+        payroll_changes = [{"period": current["period"], "value": current["value"] - previous["value"]}
+                           for previous, current in zip(payroll, payroll[1:])]
+        if payroll_changes:
+            current = payroll_changes[-1]
+            previous = payroll_changes[-2]["value"] if len(payroll_changes) > 1 else None
+            indicators.append({"id": "payrolls", "label": "Perubahan payroll nonfarm", "value": safe_number(current["value"], 0),
+                               "previous": safe_number(previous, 0), "unit": "ribu pekerjaan", "period": current["period"],
+                               "category": "labor", "source": "BLS via FRED",
+                               "url": "https://fred.stlouisfed.org/series/PAYEMS"})
+        payload = {"items": indicators, "updated_at": datetime.now(timezone.utc).isoformat(), "errors": []}
+    except Exception as exc:
+        payload = {"items": [], "updated_at": datetime.now(timezone.utc).isoformat(), "errors": [str(exc)[:180]]}
+    MACRO_CACHE.update({"expires": now + 3600, "payload": payload})
+    return payload
+
+
+def macro_ticker_context(ticker, indicators):
+    ticker = str(ticker or "").split(":")[-1].upper()
+    if ticker in {"NVDA", "AVGO", "MRVL", "AMD", "QCOM", "INTC"}:
+        sector = "semikonduktor dan belanja teknologi"
+        note = "Pertumbuhan GDP dan belanja pusat data dapat mendukung permintaan; inflasi serta suku bunga tinggi dapat menekan valuasi growth dan biaya pendanaan."
+    elif ticker in {"AAPL", "MSFT", "GOOGL", "META", "AMZN"}:
+        sector = "teknologi, layanan digital, dan belanja konsumen"
+        note = "GDP dan kondisi kerja memengaruhi belanja konsumen serta permintaan cloud/iklan; inflasi dan suku bunga dapat mengubah valuasi saham growth."
+    elif ticker in {"TSLA", "F", "GM"}:
+        sector = "otomotif dan belanja diskresioner"
+        note = "Suku bunga memengaruhi biaya pembiayaan kendaraan, sementara pekerjaan dan GDP memengaruhi daya beli; inflasi juga memengaruhi biaya input."
+    else:
+        sector = "eksposur perusahaan belum dipetakan khusus"
+        note = "Inflasi dan suku bunga dapat memengaruhi valuasi/biaya modal; tenaga kerja dan GDP memberi konteks permintaan umum. Tinjau paparan pendapatan perusahaan sebelum menarik kesimpulan."
+    values = {item.get("id"): item for item in indicators or []}
+    summary = "; ".join(f"{values[key]['label']} {values[key]['value']} {values[key]['unit']} ({values[key]['period']})"
+                         for key in ("inflation", "UNRATE", "payrolls", "A191RL1Q225SBEA") if key in values)
+    return {"ticker": ticker or "US market", "sector_context": sector, "summary": summary or "Data makro terbaru belum tersedia.",
+            "interpretation": note + " Hubungan ini kontekstual, bukan sinyal beli/jual atau bukti sebab-akibat."}
 
 
 class BriefingLinkParser(HTMLParser):
@@ -1397,6 +1491,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(HTTPStatus.NO_CONTENT)
             self.end_headers()
             return
+        if path == "/logo.svg":
+            try:
+                body = (APP_DIR / "logo.svg").read_bytes()
+            except OSError:
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path == "/api/config":
             key, model = load_settings()
             self.send_json(HTTPStatus.OK, {"model": model, "configured": bool(key)})
@@ -1420,7 +1526,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/economic-calendar":
             force = parse_qs(parsed.query).get("refresh", [""])[0] == "1"
-            self.send_json(HTTPStatus.OK, get_economic_calendar(force=force))
+            query = parse_qs(parsed.query)
+            payload = get_economic_calendar(force=force)
+            payload["indicators"] = get_latest_macro_indicators(force=force)
+            ticker = query.get("symbol", [""])[0].split(":")[-1].upper()
+            payload["ticker_impact"] = macro_ticker_context(ticker, payload["indicators"].get("items", []))
+            self.send_json(HTTPStatus.OK, payload)
             return
         if path == "/api/history":
             self.send_json(HTTPStatus.OK, {"messages": get_chat_history()})
