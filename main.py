@@ -1,4 +1,4 @@
-﻿"""Tobingview US stock dashboard with real market context, SQLite history, and OpenRouter."""
+"""Tobingview US stock dashboard with real market context, SQLite history, and OpenRouter."""
 from __future__ import annotations
 import json
 import math
@@ -1491,14 +1491,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(HTTPStatus.NO_CONTENT)
             self.end_headers()
             return
-        if path == "/logo.svg":
+        if path == "/logo.png":
             try:
-                body = (APP_DIR / "logo.svg").read_bytes()
+                body = (APP_DIR / "logo.png").read_bytes()
             except OSError:
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
             self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+            self.send_header("Content-Type", "image/png")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

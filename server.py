@@ -1,4 +1,4 @@
-﻿import json
+import json
 import os
 import re
 import sys
@@ -22,9 +22,9 @@ app = FastAPI(title="Northstar Market Terminal")
 def home():
     return FileResponse(ROOT / "index.html", media_type="text/html; charset=utf-8")
 
-@app.get("/logo.svg")
+@app.get("/logo.png")
 def logo():
-    return FileResponse(ROOT / "logo.svg", media_type="image/svg+xml")
+    return FileResponse(ROOT / "logo.png", media_type="image/png")
 
 @app.get("/api/config")
 def config():
