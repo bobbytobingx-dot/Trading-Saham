@@ -115,6 +115,7 @@ DEFAULT_WATCHLIST = [
 ]
 
 DEFAULT_SYMBOL_BY_TICKER = {ticker: symbol for symbol, ticker, *_ in DEFAULT_WATCHLIST}
+WATCHLIST_QUOTE_CACHE = {"expires": 0, "payload": None}
 
 def market_symbol_for_ticker(ticker):
     ticker = str(ticker or "").strip().upper()
@@ -155,6 +156,69 @@ def get_watchlist():
     return [{"s": r["symbol"], "t": r["ticker"], "n": r["name"],
              "q": "—" if r["is_default"] else r["quote"],
              "c": "—" if r["is_default"] else r["change"], "up": bool(r["up"])} for r in rows]
+
+def get_watchlist_quotes(force=False, tickers=None):
+    now = datetime.now(timezone.utc).timestamp()
+    all_rows = get_watchlist()
+    requested = [str(t).strip().upper() for t in (tickers or []) if re.fullmatch(r"[A-Z][A-Z0-9.]{0,9}", str(t).strip().upper())]
+    if requested:
+        available = {row["t"]: row for row in all_rows}
+        rows = [available.get(ticker, {"s": market_symbol_for_ticker(ticker), "t": ticker, "n": ticker,
+                                      "q": "—", "c": "—", "up": True}) for ticker in dict.fromkeys(requested)]
+    else:
+        rows = all_rows
+    tickers = [row["t"] for row in rows]
+    cached = WATCHLIST_QUOTE_CACHE["payload"]
+    if not force and cached and cached.get("symbols") == tickers and now < WATCHLIST_QUOTE_CACHE["expires"]:
+        return cached
+    quotes, errors = {}, []
+    try:
+        import yfinance as yf
+        history = yf.download(" ".join(tickers), period="5d", interval="1d", auto_adjust=False,
+                              group_by="ticker", threads=8, progress=False, timeout=15)
+        for ticker in tickers:
+            try:
+                if getattr(history.columns, "nlevels", 1) > 1:
+                    first = history.columns.get_level_values(0)
+                    second = history.columns.get_level_values(1)
+                    if ticker in first:
+                        close = history[ticker]["Close"].dropna()
+                    elif ticker in second:
+                        close = history.xs(ticker, axis=1, level=1)["Close"].dropna()
+                    else:
+                        continue
+                else:
+                    close = history["Close"].dropna()
+                if close.empty:
+                    continue
+                latest = float(close.iloc[-1])
+                previous = float(close.iloc[-2]) if len(close) > 1 else None
+                change = ((latest / previous) - 1) * 100 if previous else None
+                stamp = close.index[-1]
+                as_of = stamp.date().isoformat() if hasattr(stamp, "date") else str(stamp)[:10]
+                quotes[ticker] = {"close": safe_number(latest), "change_pct": safe_number(change),
+                                  "as_of": as_of, "currency": "USD"}
+            except Exception:
+                continue
+    except Exception as exc:
+        errors.append("Yahoo Finance: " + str(exc)[:180])
+    items = []
+    for row in rows:
+        quote = quotes.get(row["t"])
+        if quote:
+            change = quote["change_pct"]
+            change_text = ("+" if change is not None and change >= 0 else "") + (format(change, ".2f") + "%" if change is not None else "n/a")
+            items.append({**row, "q": "$" + format(quote["close"], ",.2f"), "c": change_text,
+                          "up": change is None or change >= 0, "close": quote["close"],
+                          "change_pct": change, "as_of": quote["as_of"], "source": "Yahoo Finance"})
+        else:
+            items.append({**row, "q": "—", "c": "—", "source": "Yahoo Finance"})
+    if len(quotes) < len(tickers):
+        errors.append(f"Quote tersedia untuk {len(quotes)} dari {len(tickers)} ticker.")
+    payload = {"items": items, "errors": errors, "symbols": tickers,
+               "updated_at": datetime.now(timezone.utc).isoformat()}
+    WATCHLIST_QUOTE_CACHE.update({"expires": now + (120 if errors else 300), "payload": payload})
+    return payload
 
 def save_ticker(ticker, name):
     ticker = ticker.strip().upper()
@@ -1576,6 +1640,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/watchlist":
             self.send_json(HTTPStatus.OK, {"items": get_watchlist()})
+            return
+        if path == "/api/quotes":
+            query = parse_qs(parsed.query)
+            force = query.get("refresh", [""])[0] == "1"
+            tickers = query.get("symbols", [""])[0].split(",") if query.get("symbols") else None
+            self.send_json(HTTPStatus.OK, get_watchlist_quotes(force=force, tickers=tickers))
             return
         if path == "/api/briefing":
             force = parse_qs(parsed.query).get("refresh", [""])[0] == "1"

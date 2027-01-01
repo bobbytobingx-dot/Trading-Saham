@@ -35,6 +35,11 @@ def config():
 def watchlist():
     return {"items": core.get_watchlist()}
 
+@app.get("/api/quotes")
+def watchlist_quotes(request: Request):
+    symbols = request.query_params.get("symbols", "").split(",")
+    return core.get_watchlist_quotes(force=request.query_params.get("refresh") == "1", tickers=symbols if symbols != [""] else None)
+
 @app.get("/api/history")
 def history():
     return {"messages": []}
