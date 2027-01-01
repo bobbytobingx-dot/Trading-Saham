@@ -176,7 +176,7 @@ document.querySelector("#chat-form").addEventListener("submit",async event=>{
   send.disabled=true;send.textContent="…";
   const pending=document.createElement("div");pending.className="chat-msg assistant";pending.textContent="Gemma sedang mengetik…";chatLog.append(pending);
   try{
-    const response=await fetch("/api/chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({symbol:cur.s,timeframe:interval,messages:chatHistory})});
+    const apiMessages=chatHistory.slice(-8).map(message=>({...message,content:message.role==="assistant"&&message.content.length>1800?"[Jawaban lama dipangkas untuk konteks. Lihat riwayat di atas.]\n"+message.content.slice(-1800):message.content.slice(0,3500)}));const response=await fetch("/api/chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({symbol:cur.s,timeframe:interval,messages:apiMessages})});
     const data=await response.json();
     if(!response.ok)throw new Error(data.error||"Chat gagal.");
     chatHistory.push({role:"assistant",content:data.reply});
