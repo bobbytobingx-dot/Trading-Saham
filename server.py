@@ -85,7 +85,7 @@ async def add_ticker(request: Request):
         name = str(data.get("name", ticker)).strip() or ticker
         if not re.fullmatch(r"[A-Z][A-Z0-9.]{0,9}", ticker):
             raise ValueError("Ticker tidak valid.")
-        item = {"s": "NASDAQ:" + ticker, "t": ticker, "n": name[:80], "q": "—", "c": "—", "up": True}
+        item = {"s": core.market_symbol_for_ticker(ticker), "t": ticker, "n": name[:80], "q": "—", "c": "—", "up": True}
         return {"item": item}
     except Exception as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)

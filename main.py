@@ -46,13 +46,79 @@ Jangan menjanjikan profit atau memberi instruksi beli/jual personal. Bantu pengg
 Tulis teks biasa tanpa Markdown, asterisk, atau judul dekoratif. Gunakan paragraf ringkas dan daftar bernomor bila membantu."""
 
 DEFAULT_WATCHLIST = [
-    ("NASDAQ:AAPL", "AAPL", "Apple Inc.", "$213.07", "+0.88%", 1),
-    ("NASDAQ:NVDA", "NVDA", "NVIDIA", "$144.42", "+2.14%", 1),
-    ("NASDAQ:MSFT", "MSFT", "Microsoft", "$478.04", "−0.36%", 0),
-    ("NASDAQ:TSLA", "TSLA", "Tesla", "$339.34", "+1.52%", 1),
-    ("NASDAQ:AMZN", "AMZN", "Amazon", "$214.00", "+0.42%", 1),
-    ("NASDAQ:GOOGL", "GOOGL", "Alphabet", "$172.75", "−0.18%", 0),
+    ("NASDAQ:AAPL", "AAPL", "Apple Inc.", "—", "—", 1),
+    ("NASDAQ:NVDA", "NVDA", "NVIDIA", "—", "—", 1),
+    ("NASDAQ:MSFT", "MSFT", "Microsoft", "—", "—", 1),
+    ("NASDAQ:TSLA", "TSLA", "Tesla", "—", "—", 1),
+    ("NASDAQ:AMZN", "AMZN", "Amazon", "—", "—", 1),
+    ("NASDAQ:GOOGL", "GOOGL", "Alphabet", "—", "—", 1),
+    ("NASDAQ:META", "META", "Meta Platforms", "—", "—", 1),
+    ("NASDAQ:AVGO", "AVGO", "Broadcom", "—", "—", 1),
+    ("NASDAQ:AMD", "AMD", "Advanced Micro Devices", "—", "—", 1),
+    ("NASDAQ:NFLX", "NFLX", "Netflix", "—", "—", 1),
+    ("NASDAQ:COST", "COST", "Costco", "—", "—", 1),
+    ("NASDAQ:ORCL", "ORCL", "Oracle", "—", "—", 1),
+    ("NASDAQ:CSCO", "CSCO", "Cisco", "—", "—", 1),
+    ("NASDAQ:QCOM", "QCOM", "Qualcomm", "—", "—", 1),
+    ("NASDAQ:INTC", "INTC", "Intel", "—", "—", 1),
+    ("NASDAQ:MU", "MU", "Micron Technology", "—", "—", 1),
+    ("NASDAQ:AMAT", "AMAT", "Applied Materials", "—", "—", 1),
+    ("NASDAQ:LRCX", "LRCX", "Lam Research", "—", "—", 1),
+    ("NASDAQ:MRVL", "MRVL", "Marvell Technology", "—", "—", 1),
+    ("NASDAQ:PLTR", "PLTR", "Palantir", "—", "—", 1),
+    ("NASDAQ:PANW", "PANW", "Palo Alto Networks", "—", "—", 1),
+    ("NASDAQ:CRWD", "CRWD", "CrowdStrike", "—", "—", 1),
+    ("NASDAQ:ADBE", "ADBE", "Adobe", "—", "—", 1),
+    ("NASDAQ:TMUS", "TMUS", "T-Mobile US", "—", "—", 1),
+    ("NASDAQ:PEP", "PEP", "PepsiCo", "—", "—", 1),
+    ("NASDAQ:SBUX", "SBUX", "Starbucks", "—", "—", 1),
+    ("NASDAQ:ISRG", "ISRG", "Intuitive Surgical", "—", "—", 1),
+    ("NASDAQ:TXN", "TXN", "Texas Instruments", "—", "—", 1),
+    ("NASDAQ:VRTX", "VRTX", "Vertex Pharmaceuticals", "—", "—", 1),
+    ("NASDAQ:WMT", "WMT", "Walmart", "—", "—", 1),
+    ("NASDAQ:ARM", "ARM", "Arm Holdings", "—", "—", 1),
+    ("NASDAQ:HOOD", "HOOD", "Robinhood Markets", "—", "—", 1),
+    ("NASDAQ:COIN", "COIN", "Coinbase", "—", "—", 1),
+    ("NASDAQ:SOFI", "SOFI", "SoFi Technologies", "—", "—", 1),
+    ("NASDAQ:SHOP", "SHOP", "Shopify", "—", "—", 1),
+    ("NASDAQ:MRNA", "MRNA", "Moderna", "—", "—", 1),
+    ("NASDAQ:GILD", "GILD", "Gilead Sciences", "—", "—", 1),
+    ("NASDAQ:BKNG", "BKNG", "Booking Holdings", "—", "—", 1),
+    ("NYSE:UBER", "UBER", "Uber Technologies", "—", "—", 1),
+    ("NYSE:JPM", "JPM", "JPMorgan Chase", "—", "—", 1),
+    ("NYSE:V", "V", "Visa", "—", "—", 1),
+    ("NYSE:MA", "MA", "Mastercard", "—", "—", 1),
+    ("NYSE:XOM", "XOM", "Exxon Mobil", "—", "—", 1),
+    ("NYSE:CVX", "CVX", "Chevron", "—", "—", 1),
+    ("NYSE:LLY", "LLY", "Eli Lilly", "—", "—", 1),
+    ("NYSE:JNJ", "JNJ", "Johnson & Johnson", "—", "—", 1),
+    ("NYSE:UNH", "UNH", "UnitedHealth Group", "—", "—", 1),
+    ("NYSE:ABBV", "ABBV", "AbbVie", "—", "—", 1),
+    ("NYSE:HD", "HD", "Home Depot", "—", "—", 1),
+    ("NYSE:PG", "PG", "Procter & Gamble", "—", "—", 1),
+    ("NYSE:KO", "KO", "Coca-Cola", "—", "—", 1),
+    ("NYSE:MCD", "MCD", "McDonald's", "—", "—", 1),
+    ("NYSE:IBM", "IBM", "IBM", "—", "—", 1),
+    ("NYSE:CAT", "CAT", "Caterpillar", "—", "—", 1),
+    ("NYSE:GE", "GE", "GE Aerospace", "—", "—", 1),
+    ("NYSE:BA", "BA", "Boeing", "—", "—", 1),
+    ("NYSE:DIS", "DIS", "Walt Disney", "—", "—", 1),
+    ("NYSE:TSM", "TSM", "Taiwan Semiconductor ADR", "—", "—", 1),
+    ("NYSE:CRM", "CRM", "Salesforce", "—", "—", 1),
+    ("NYSE:NOW", "NOW", "ServiceNow", "—", "—", 1),
+    ("NYSE:WFC", "WFC", "Wells Fargo", "—", "—", 1),
+    ("NYSE:GS", "GS", "Goldman Sachs", "—", "—", 1),
+    ("NYSE:NKE", "NKE", "Nike", "—", "—", 1),
+    ("NYSE:PFE", "PFE", "Pfizer", "—", "—", 1),
+    ("NYSE:F", "F", "Ford Motor", "—", "—", 1),
+    ("NYSE:GM", "GM", "General Motors", "—", "—", 1),
 ]
+
+DEFAULT_SYMBOL_BY_TICKER = {ticker: symbol for symbol, ticker, *_ in DEFAULT_WATCHLIST}
+
+def market_symbol_for_ticker(ticker):
+    ticker = str(ticker or "").strip().upper()
+    return DEFAULT_SYMBOL_BY_TICKER.get(ticker, "NASDAQ:" + ticker)
 
 def connect_db():
     db = sqlite3.connect(DB_PATH, timeout=10)
@@ -86,8 +152,9 @@ def init_db():
 def get_watchlist():
     with connect_db() as db:
         rows = db.execute("SELECT * FROM watchlist ORDER BY is_default DESC, created_at, ticker").fetchall()
-    return [{"s": r["symbol"], "t": r["ticker"], "n": r["name"], "q": r["quote"],
-             "c": r["change"], "up": bool(r["up"])} for r in rows]
+    return [{"s": r["symbol"], "t": r["ticker"], "n": r["name"],
+             "q": "—" if r["is_default"] else r["quote"],
+             "c": "—" if r["is_default"] else r["change"], "up": bool(r["up"])} for r in rows]
 
 def save_ticker(ticker, name):
     ticker = ticker.strip().upper()
@@ -96,7 +163,7 @@ def save_ticker(ticker, name):
     name = name.strip() or ticker
     if len(name) > 80:
         raise ValueError("Nama perusahaan maksimal 80 karakter.")
-    symbol = "NASDAQ:" + ticker
+    symbol = market_symbol_for_ticker(ticker)
     with connect_db() as db:
         db.execute("""INSERT INTO watchlist(symbol,ticker,name,quote,change,up,is_default,created_at)
             VALUES(?,?,?,'—','—',1,0,?)
