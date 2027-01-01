@@ -43,7 +43,7 @@ try{const saved=JSON.parse(localStorage.getItem("northstar-watchlist")||"null");
 function draw(){let w=document.querySelector("#watch"),o=document.querySelector("#overview");w.innerHTML=o.innerHTML="";a.forEach(x=>{let b=document.createElement("button");b.className="stock"+(cur===x?" active":"");b.innerHTML="<b>"+x.t+"</b><span class='gain "+(x.up?"":"red")+"'>"+x.c+"</span>";b.onclick=()=>choose(x);w.append(b);let r=document.createElement("div");r.className="row";r.innerHTML="<span>"+x.t+"<small>"+x.n+"</small></span><span class='quote'>"+x.v+"<small class='"+(x.up?"gain":"red")+"'>"+x.c+"</small></span>";r.onclick=()=>choose(x);o.append(r)})}
 function chart(){let q=new URLSearchParams({symbol:cur.s,interval:interval,theme:(document.documentElement.dataset.theme||"dark"),style:"1",locale:"en",timezone:"America/New_York",hide_side_toolbar:"1",allow_symbol_change:"1"});document.querySelector("#chart").innerHTML="<iframe title='TradingView stock chart' src='https://www.tradingview.com/widgetembed/?"+q+"'></iframe>"}
 function choose(x){cur=x;localStorage.setItem("northstar-active-ticker",x.t);document.querySelector("#company").textContent=x.n+" · "+x.t;document.querySelector("#price").childNodes[0].textContent=x.v;draw();chart();refreshMarketContext()}
-document.querySelectorAll("[data-p]").forEach(b=>b.onclick=()=>{interval=b.dataset.p;chart()});document.querySelector("#add").onclick=async()=>{let t=prompt("Ticker US, contoh MRVL");if(!t)return;t=t.trim().toUpperCase();if(!/^[A-Z][A-Z0-9.]{0,9}$/.test(t))return alert("Ticker tidak valid");let x=a.find(y=>y.t===t);if(!x){try{const response=await fetch("/api/watchlist",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ticker:t,name:t})});const data=await response.json();if(!response.ok)throw Error(data.error||"Ticker gagal disimpan");x={t:data.item.t,n:data.item.n,v:data.item.q,c:data.item.c,up:data.item.up,s:data.item.s}}catch(error){alert(error.message||"Ticker gagal ditambahkan");return}a.push(x);localStorage.setItem("northstar-watchlist",JSON.stringify(a))}choose(x)};
+document.querySelectorAll("[data-p]").forEach(b=>b.onclick=()=>{interval=b.dataset.p;chart()});document.querySelector("#add").onclick=async()=>{let t=prompt("Ticker US, contoh MRVL");if(!t)return;t=t.trim().toUpperCase();if(!/^[A-Z][A-Z0-9.]{0,9}$/.test(t))return alert("Ticker tidak valid");let x=a.find(y=>y.t===t);if(!x){try{const response=await fetch("/api/watchlist",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ticker:t,name:t})});const raw=await response.text();let data;try{data=JSON.parse(raw)}catch{throw new Error(`Server mengembalikan respons non-JSON (HTTP ${response.status}). Periksa Runtime Logs Vercel.`)}if(!response.ok)throw Error(data.error||"Ticker gagal disimpan");x={t:data.item.t,n:data.item.n,v:data.item.q,c:data.item.c,up:data.item.up,s:data.item.s}}catch(error){alert(error.message||"Ticker gagal ditambahkan");return}a.push(x);localStorage.setItem("northstar-watchlist",JSON.stringify(a))}choose(x)};
 let m=[["NVDA","+2.14%",0],["TSLA","+1.52%",0],["AVGO","+1.08%",0],["AAPL","+0.88%",0],["META","−0.31%",1],["MSFT","−0.36%",1]];document.querySelector("#tiles").innerHTML=m.map(x=>"<div class='tile "+(x[2]?"red":"")+"'>"+x[0]+"<br>"+x[1]+"</div>").join("");draw();chart();restoreLocalData();
 const themeToggle=document.querySelector("#theme-toggle");
 function setTheme(theme){document.documentElement.dataset.theme=theme;localStorage.setItem("northstar-theme",theme);themeToggle.innerHTML=(theme==="dark"?"&#9788; <span>Light mode</span>":"&#9790; <span>Dark mode</span>");chart()}
@@ -177,8 +177,8 @@ document.querySelector("#chat-form").addEventListener("submit",async event=>{
   const pending=document.createElement("div");pending.className="chat-msg assistant";pending.textContent="Gemma sedang mengetik…";chatLog.append(pending);
   try{
     const apiMessages=chatHistory.slice(-8).map(message=>({...message,content:message.role==="assistant"&&message.content.length>1800?"[Jawaban lama dipangkas untuk konteks. Lihat riwayat di atas.]\n"+message.content.slice(-1800):message.content.slice(0,3500)}));const response=await fetch("/api/chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({symbol:cur.s,timeframe:interval,messages:apiMessages})});
-    const data=await response.json();
-    if(!response.ok)throw new Error(data.error||"Chat gagal.");
+    const raw=await response.text();let data;try{data=JSON.parse(raw)}catch{throw new Error(`Server mengembalikan respons non-JSON (HTTP ${response.status}). Periksa Runtime Logs Vercel.`)}
+    if(!response.ok)throw new Error(data.error||`Chat gagal (HTTP ${response.status}).`);
     chatHistory.push({role:"assistant",content:data.reply});
     localStorage.setItem("northstar-chat-history",JSON.stringify(chatHistory));
     pending.textContent=cleanAssistantText(data.reply);
@@ -212,7 +212,7 @@ async function restoreLocalData(){
 restoreLocalData();
 
 async function refreshIndices(){
-  try{const response=await fetch("/api/indices");const data=await response.json();if(!response.ok)throw Error("Yahoo Finance index feed unavailable");
+  try{const response=await fetch("/api/indices");const raw=await response.text();let data;try{data=JSON.parse(raw)}catch{throw new Error(`Server mengembalikan respons non-JSON (HTTP ${response.status}). Periksa Runtime Logs Vercel.`)}if(!response.ok)throw Error("Yahoo Finance index feed unavailable");
     renderIndexChart(data.items);data.items.forEach(item=>{const price=document.querySelector('[data-index-price="'+item.code+'"]'),change=document.querySelector('[data-index-change="'+item.code+'"]');if(!price||!change)return;price.textContent=Number(item.close).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});const pct=item.change_pct==null?"n/a":(item.change_pct>=0?"+":"")+item.change_pct+"%";const points=item.change_points==null?"":" | "+(item.change_points>=0?"+":"")+item.change_points;change.textContent=pct+points+" | close "+item.as_of;change.classList.toggle("red",item.change_pct<0)});
     if(data.errors?.length)console.warn("Index data incomplete",data.errors)
   }catch(error){document.querySelectorAll("[data-index-price]").forEach(node=>node.textContent="Tidak tersedia");document.querySelectorAll("[data-index-change]").forEach(node=>node.textContent="Feed Yahoo Finance gagal")}
@@ -246,7 +246,7 @@ document.querySelector("#calendar-refresh").onclick=()=>refreshEconomicCalendar(
 
 async function refreshMonitoring(){
   const button=document.querySelector("#monitor-refresh"),label=document.querySelector("#monitor-updated");button.disabled=true;button.textContent="Mengambil data...";
-  try{const response=await fetch("/api/overview");const data=await response.json();if(!response.ok)throw Error(data.error||"Monitoring gagal");
+  try{const response=await fetch("/api/overview");const raw=await response.text();let data;try{data=JSON.parse(raw)}catch{throw new Error(`Server mengembalikan respons non-JSON (HTTP ${response.status}). Periksa Runtime Logs Vercel.`)}if(!response.ok)throw Error(data.error||"Monitoring gagal");
     renderWatchCharts(data);document.querySelector("#monitor-up").textContent=data.breadth.up;document.querySelector("#monitor-down").textContent=data.breadth.down;document.querySelector("#monitor-median").textContent=(data.breadth.median_return_5d_pct??"n/a")+"%";document.querySelector("#monitor-sample").textContent=data.breadth.sample_size;
     label.textContent="Snapshot "+new Date(data.updated_at).toLocaleString()+" | return 5 sesi";monitorRows.replaceChildren();
     data.items.forEach(x=>{const row=document.createElement("div");row.className="monitor-row";const name=document.createElement("b");name.textContent=x.ticker;const move=document.createElement("span");move.className=(x.return_5d_pct??0)>=0?"gain":"red";move.textContent=(x.return_5d_pct??"n/a")+"% | RSI "+(x.rsi14??"n/a");const levels=document.createElement("small");levels.textContent="Close "+x.close+" | S/R "+x.support+" / "+x.resistance+" | "+x.signal;row.append(name,move,levels);monitorRows.append(row)});
@@ -361,7 +361,7 @@ async function refreshMarketContext(){
   status.textContent="Mengambil snapshot "+requested.t+" dari Yahoo Finance…";
   try{
     const response=await fetch("/api/market?symbol="+encodeURIComponent(requested.s));
-    const data=await response.json();
+    const raw=await response.text();let data;try{data=JSON.parse(raw)}catch{throw new Error(`Server mengembalikan respons non-JSON (HTTP ${response.status}). Periksa Runtime Logs Vercel.`)}
     if(!response.ok)throw new Error(data.error||"data tidak tersedia");
     if(requestId!==marketRequest)return;
     const day=data.returns_pct?.["1d"];
