@@ -1339,20 +1339,26 @@ def ask_market_scan(question, timeframe):
         return build_market_scan_answer(snapshots, errors, briefing), "Data lokal | market scan"
 
 
-def ask_chat(symbol, timeframe, messages):
+def ask_chat(symbol, timeframe, messages, client_context=None):
     latest_question = messages[-1]["content"]
     if is_broad_market_question(latest_question):
         return ask_market_scan(latest_question, timeframe)
     chosen_symbol = resolve_chat_symbol(symbol, latest_question)
     snapshot = None
-    try:
-        snapshot = get_market_snapshot(chosen_symbol)
-        market = json.dumps(compact_market_snapshot(snapshot), ensure_ascii=False, separators=(",", ":"))
-    except (RuntimeError, ValueError) as exc:
-        market = f"Data pasar otomatis tidak tersedia: {exc}. Jangan mengarang angka."
+    client_context = client_context if isinstance(client_context, dict) else {}
+    supplied_snapshot = client_context.get("snapshot")
+    if isinstance(supplied_snapshot, dict) and str(supplied_snapshot.get("ticker", "")).upper() == chosen_symbol.split(":")[-1].upper():
+        snapshot = supplied_snapshot
+        market = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+    else:
+        try:
+            snapshot = get_market_snapshot(chosen_symbol)
+            market = json.dumps(compact_market_snapshot(snapshot), ensure_ascii=False, separators=(",", ":"))
+        except (RuntimeError, ValueError) as exc:
+            market = f"Data pasar otomatis tidak tersedia: {exc}. Jangan mengarang angka."
     today = datetime.now(timezone.utc).date().isoformat()
-    briefing = get_live_briefing()
-    calendar = get_economic_calendar()
+    briefing = client_context.get("briefing") if isinstance(client_context.get("briefing"), dict) else BRIEFING_CACHE.get("payload") or {"items": []}
+    calendar = client_context.get("calendar") if isinstance(client_context.get("calendar"), dict) else ECON_CACHE.get("payload") or {"events": []}
     briefing_text = json.dumps(briefing.get("items", [])[:12], ensure_ascii=False, separators=(",", ":"))
     calendar_text = json.dumps(calendar.get("events", [])[:16], ensure_ascii=False, separators=(",", ":"))
     system = (SYSTEM_PROMPT + f"\nTanggal analisis UTC: {today}. Ticker untuk pertanyaan terakhir: {chosen_symbol}; timeframe chart: {timeframe}.\n"
