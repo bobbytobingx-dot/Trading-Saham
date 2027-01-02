@@ -27,6 +27,7 @@ DEFAULT_MODEL = "google/gemma-4-31b-it:free"
 FREE_FALLBACKS = ["google/gemma-4-26b-a4b-it:free", "openrouter/free"]
 MAX_BODY = 24_000
 MARKET_CACHE_SECONDS = 900
+COMMODITY_CACHE = {}
 SYSTEM_PROMPT = """Anda adalah asisten analisis saham AS yang praktis. Jawab dalam Bahasa Indonesia yang jelas dan profesional.
 Anda menerima snapshot Yahoo Finance yang memiliki tanggal. Harga tersebut adalah penutupan terakhir yang tersedia dan mungkin tertunda, bukan otomatis harga live. Sebutkan tanggal data.
 Susun analisis praktis dari: price action dan struktur tren; momentum/volume; fundamental; katalis; manajemen risiko; lalu skenario bersyarat. Gunakan OHLC, swing, level, candle, rasio volume, EMA/SMA, RSI, MACD, ATR, serta volatilitas jika tersedia. Bedakan observasi dari interpretasi.
@@ -1772,6 +1773,90 @@ def is_market_policy_question(question):
     return any(term in q for term in policy_terms) and any(term in q for term in market_terms)
 
 
+def detect_commodity_topic(question):
+    q = question.lower()
+    topics = (
+        ("tembaga", "copper", {"name": "tembaga", "symbol": "HG=F", "market": "COMEX copper futures"}),
+        ("emas", "gold", {"name": "emas", "symbol": "GC=F", "market": "COMEX gold futures"}),
+        ("perak", "silver", {"name": "perak", "symbol": "SI=F", "market": "COMEX silver futures"}),
+        ("minyak", "crude oil", {"name": "minyak mentah", "symbol": "CL=F", "market": "WTI crude futures"}),
+        ("gas alam", "natural gas", {"name": "gas alam", "symbol": "NG=F", "market": "Henry Hub natural gas futures"}),
+    )
+    for first, second, topic in topics:
+        if first in q or second in q:
+            return topic
+    return None
+
+
+def get_commodity_snapshot(topic, force=False):
+    key = topic["symbol"]
+    cached = COMMODITY_CACHE.get(key)
+    now = datetime.now(timezone.utc).timestamp()
+    if not force and cached and now - cached["retrieved_at"] < MARKET_CACHE_SECONDS:
+        return cached["payload"]
+    try:
+        import pandas as pd
+        import yfinance as yf
+        history = yf.Ticker(key).history(period="1y", interval="1d", auto_adjust=False, timeout=9)
+        if history is None or history.empty or "Close" not in history:
+            raise RuntimeError("Yahoo Finance tidak mengembalikan candle futures.")
+        close = history["Close"].dropna().astype(float)
+        if close.empty:
+            raise RuntimeError("Seri harga futures kosong.")
+        latest = float(close.iloc[-1])
+        def change(sessions):
+            if len(close) <= sessions:
+                return None
+            return safe_number((latest / float(close.iloc[-sessions - 1]) - 1) * 100, 2)
+        delta = close.diff()
+        gains = delta.clip(lower=0).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+        losses = (-delta.clip(upper=0)).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+        rs = gains / losses.replace(0, float("nan"))
+        rsi = safe_number((100 - 100 / (1 + rs)).iloc[-1], 1)
+        high = history["High"].reindex(close.index).astype(float)
+        low = history["Low"].reindex(close.index).astype(float)
+        previous = close.shift(1)
+        true_range = pd.concat([high - low, (high - previous).abs(), (low - previous).abs()], axis=1).max(axis=1)
+        volume = history["Volume"].reindex(close.index).dropna().astype(float) if "Volume" in history else pd.Series(dtype=float)
+        volume_ratio = float(volume.iloc[-1]) / float(volume.tail(20).mean()) if len(volume) >= 20 and volume.tail(20).mean() else None
+        last_date = close.index[-1].date().isoformat() if hasattr(close.index[-1], "date") else str(close.index[-1])[:10]
+        last_bar = history.loc[close.index[-1]]
+        payload = {"available": True, "instrument": topic["market"], "ticker": key, "name": topic["name"],
+                   "source": "Yahoo Finance", "as_of": last_date, "currency": "USD", "price_unit": "USD per pound" if key == "HG=F" else "USD per contract unit",
+                   "close": safe_number(latest, 4), "return_5d_pct": change(5), "return_1m_pct": change(21),
+                   "ema20": safe_number(close.ewm(span=20, adjust=False).mean().iloc[-1], 4),
+                   "ema50": safe_number(close.ewm(span=50, adjust=False).mean().iloc[-1], 4),
+                   "ema200": safe_number(close.ewm(span=200, adjust=False).mean().iloc[-1], 4) if len(close) >= 200 else None,
+                   "rsi14": rsi, "atr14": safe_number(true_range.rolling(14).mean().iloc[-1], 4),
+                   "support_20d": safe_number(low.tail(20).min(), 4), "resistance_20d": safe_number(high.tail(20).max(), 4),
+                   "volume_vs_20d": safe_number(volume_ratio, 2) if volume_ratio is not None else None,
+                   "daily_candle": {name.lower(): safe_number(last_bar.get(name), 4) for name in ("Open", "High", "Low", "Close")},
+                   "daily_sessions": len(close)}
+    except Exception as exc:
+        payload = {"available": False, "instrument": topic["market"], "ticker": key, "name": topic["name"],
+                   "source": "Yahoo Finance", "reason": str(exc)[:200]}
+    COMMODITY_CACHE[key] = {"retrieved_at": now, "payload": payload}
+    return payload
+
+
+def build_commodity_fallback_answer(topic, commodity, briefing):
+    label = topic["name"].capitalize()
+    lines = []
+    if commodity.get("available"):
+        trend = "di atas" if commodity.get("close", 0) > commodity.get("ema20", float("inf")) else "di bawah"
+        lines.append(f"Data {label}: {commodity['instrument']} ditutup pada {commodity['close']} USD per {commodity['as_of']}. Return 5 sesi {commodity.get('return_5d_pct')}%, 1 bulan {commodity.get('return_1m_pct')}%; RSI14 {commodity.get('rsi14')}. Harga {trend} EMA20. Rentang 20 sesi {commodity.get('support_20d')}–{commodity.get('resistance_20d')}. Sumber: {commodity['source']}.")
+    else:
+        lines.append(f"Feed harga {label} ({commodity.get('ticker')}) belum tersedia: {commodity.get('reason', 'data provider gagal')}. Saya tidak memakai harga ticker saham aktif sebagai pengganti.")
+    related = [item for item in (briefing or {}).get("items", [])
+               if re.search(r"copper|tembaga|metal|mining|mine|tariff", item.get("title", ""), re.I)][:4]
+    if related:
+        lines.append("Headline yang relevan: " + "; ".join(f"{item.get('title')} ({item.get('publisher', item.get('feed', 'sumber'))}, {item.get('published', 'waktu tidak tersedia')})" for item in related) + ".")
+    lines.append("Kaitan ke saham AS: harga tembaga dipengaruhi permintaan konstruksi, jaringan listrik, elektronik/EV, produksi tambang, stok, dolar AS, suku bunga, dan permintaan China. Kenaikan tembaga bisa membantu penambang berbiaya rendah, tetapi juga menaikkan biaya bagi produsen kabel, perangkat, dan konstruksi. Dampaknya berbeda per perusahaan; korelasi bukan sebab-akibat.")
+    lines.append("Untuk pemula, bedakan eksposur langsung melalui produk berjangka/ETF komoditas dari saham penambang seperti perusahaan copper miners: ETF berjangka dapat mengalami biaya rollover, sedangkan penambang punya risiko operasional, utang, izin, dan biaya energi. Hindari leverage dan jangan menjadikan satu headline sebagai dasar posisi.")
+    lines.append("Model Ridge aplikasi dilatih untuk return saham, bukan harga futures tembaga, jadi angka ML saham tidak layak dipakai sebagai prediksi tembaga. Untuk menilai perusahaan, lanjutkan dengan ticker emiten dan data fundamentalnya.")
+    return "\n\n".join(lines)
+
+
 def model_failure_summary(error):
     text = str(error).lower()
     if "429" in text or "rate-limit" in text or "rate limited" in text:
@@ -1813,9 +1898,11 @@ def ask_chat(symbol, timeframe, messages, client_context=None):
     latest_question = messages[-1]["content"]
     if is_broad_market_question(latest_question):
         return ask_market_scan(latest_question, timeframe)
+    commodity_topic = detect_commodity_topic(latest_question)
     policy_question = is_market_policy_question(latest_question)
     chosen_symbol = resolve_chat_symbol(symbol, latest_question)
     snapshot = None
+    commodity_snapshot = get_commodity_snapshot(commodity_topic) if commodity_topic else None
     client_context = client_context if isinstance(client_context, dict) else {}
     briefing = client_context.get("briefing") if isinstance(client_context.get("briefing"), dict) else BRIEFING_CACHE.get("payload") or {"items": []}
     calendar = client_context.get("calendar") if isinstance(client_context.get("calendar"), dict) else ECON_CACHE.get("payload") or {"events": []}
@@ -1823,17 +1910,23 @@ def ask_chat(symbol, timeframe, messages, client_context=None):
         known_tickers = [row["ticker"] for row in db.execute("SELECT ticker FROM watchlist").fetchall()]
     explicit_ticker = bool(requested_scan_tickers(latest_question, known_tickers))
     supplied_snapshot = client_context.get("snapshot")
-    if policy_question and not explicit_ticker:
+    if commodity_topic and not explicit_ticker:
+        market = "Snapshot komoditas terkait pertanyaan (bukan snapshot ticker chart):\n" + json.dumps(commodity_snapshot, ensure_ascii=False, separators=(",", ":"))
+    elif policy_question and not explicit_ticker:
         # Don't block a broad policy question on a cold, two-year download for
         # whichever ticker happens to be selected in the chart.
         market = "Pertanyaan lintas pasar tentang kebijakan AS. Jangan membatasi jawaban ke ticker aktif. Gunakan berita dan kalender yang disertakan; gunakan ML hanya sebagai konteks teknikal, bukan dampak kausal kebijakan."
     elif isinstance(supplied_snapshot, dict) and str(supplied_snapshot.get("ticker", "")).upper() == chosen_symbol.split(":")[-1].upper():
         snapshot = supplied_snapshot
         market = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+        if commodity_snapshot:
+            market += "\nSnapshot komoditas terkait: " + json.dumps(commodity_snapshot, ensure_ascii=False, separators=(",", ":"))
     else:
         try:
             snapshot = get_market_snapshot(chosen_symbol)
             market = json.dumps(compact_market_snapshot(snapshot), ensure_ascii=False, separators=(",", ":"))
+            if commodity_snapshot:
+                market += "\nSnapshot komoditas terkait: " + json.dumps(commodity_snapshot, ensure_ascii=False, separators=(",", ":"))
         except (RuntimeError, ValueError) as exc:
             market = f"Data pasar otomatis tidak tersedia: {exc}. Jangan mengarang angka."
     latest_question = messages[-1]["content"].lower()
@@ -1843,21 +1936,29 @@ def ask_chat(symbol, timeframe, messages, client_context=None):
     if snapshot and asks_entry_exit:
         return build_entry_exit_answer(snapshot), "Data lokal | entry/exit bersyarat"
     today = datetime.now(timezone.utc).date().isoformat()
-    briefing_text = json.dumps(briefing.get("items", [])[:12], ensure_ascii=False, separators=(",", ":"))
+    briefing_items = briefing.get("items", [])
+    if commodity_topic:
+        commodity_terms = r"copper|tembaga|metal|mining|mine|tariff|commodity|komoditas"
+        briefing_items = [item for item in briefing_items if re.search(commodity_terms, item.get("title", ""), re.I)]
+    briefing_text = json.dumps(briefing_items[:8] if commodity_topic else briefing_items[:12], ensure_ascii=False, separators=(",", ":"))
     calendar_text = json.dumps(calendar.get("events", [])[:16], ensure_ascii=False, separators=(",", ":"))
     cached_scan = MARKET_SCAN_CACHE.get("payload")
     scan_is_recent = cached_scan and datetime.now(timezone.utc).timestamp() < MARKET_SCAN_CACHE.get("expires", 0)
     ml_context = "Belum ada hasil ML watchlist di cache proses ini; jangan mengarang angka."
+    if commodity_topic:
+        ml_context = "Model Ridge aplikasi dilatih untuk return saham, bukan futures komoditas; jangan gunakan prediksi saham sebagai prediksi tembaga."
     if scan_is_recent:
         ml_context = json.dumps({"model": cached_scan.get("model", {}),
                                  "top_tickers": [{"ticker": row.get("ticker"), "predicted_return_1d_pct": row.get("predicted_return_1d_pct"), "as_of": row.get("as_of")} for row in cached_scan.get("items", [])[:5]]},
                                 ensure_ascii=False, separators=(",", ":"))
-    system = (SYSTEM_PROMPT + f"\nTanggal analisis UTC: {today}. Ticker untuk pertanyaan terakhir: {chosen_symbol}; timeframe chart: {timeframe}.\n"
+    subject = f"komoditas {commodity_topic['name']} ({commodity_topic['market']}); abaikan ticker aktif {chosen_symbol}" if commodity_topic and not explicit_ticker else chosen_symbol
+    system = (SYSTEM_PROMPT + f"\nTanggal analisis UTC: {today}. Subjek pertanyaan terakhir: {subject}; timeframe chart: {timeframe}.\n"
               "Snapshot pasar otomatis khusus ticker tersebut:\n" + market +
               "\nBerita terbaru politik/geopolitik/pengumuman resmi (RSS, judul, penerbit, waktu dan URL; mungkin kosong):\n" + briefing_text +
               "\nGunakan hanya berita yang relevan, sebut sumber dan waktu; headline bukan bukti dampak harga.\n"
               "\nAgenda ekonomi resmi mendatang (tanggal, waktu ET, sumber):\n" + calendar_text +
               "\nRingkasan ML watchlist yang mungkin tersedia (ridge next-session; validasi historis, bukan kausalitas):\n" + ml_context +
+              ((f"\nPertanyaan utama tentang {commodity_topic['name']}. Gunakan snapshot futures {commodity_topic['market']} di atas jika tersedia; jangan gunakan ticker saham aktif sebagai pengganti. Jawab hubungan dengan saham AS, faktor penggerak, risiko pemula, dan bedakan data harga komoditas dari saham penambang. Jangan gunakan ML yang dilatih pada saham sebagai prediksi harga komoditas. Jika feed futures gagal, nyatakan itu lalu jawab konsep secara umum tanpa mengarang harga.\n") if commodity_topic else "") +
               ("\nPertanyaan ini membahas kebijakan lintas pasar. Jawab inti pertanyaan secara langsung. Prioritaskan berita terbaru yang diberikan; bedakan proposal dari kebijakan yang berlaku; jelaskan sektor yang mungkin diuntungkan/dirugikan dengan rantai dampak dan ketidakpastian; lalu sebut data yang perlu dipantau. Jangan fokus ke ticker chart aktif kecuali disebut pengguna. Pisahkan analisis Gemma dari sinyal ML; ML teknikal tidak mengukur dampak sebab-akibat kebijakan.\n" if policy_question else "") +
               "\nSnapshot dapat berasal dari cache maksimal 15 menit. Jelaskan tanggal data dan sumbernya. "
               "Data historis percakapan mungkin membahas ticker lain; jangan gunakan data ticker lama sebagai data ticker saat ini. "
@@ -1865,6 +1966,8 @@ def ask_chat(symbol, timeframe, messages, client_context=None):
     try:
         answer, model = request_model([{"role": "system", "content": system}, *(messages[-4:] if policy_question else messages[-6:])])
     except RuntimeError as exc:
+        if commodity_topic:
+            return format_assistant_response(build_commodity_fallback_answer(commodity_topic, commodity_snapshot, briefing)), "Data komoditas lokal | OpenRouter sementara gagal"
         if policy_question:
             return format_assistant_response(build_policy_fallback_answer(briefing, calendar, cached_scan, exc)), "Ringkasan lokal | OpenRouter sementara gagal"
         if snapshot is None:
