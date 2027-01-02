@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import re
@@ -102,7 +103,7 @@ async def chat(request: Request):
         symbol = str(data.get("symbol", "NASDAQ:AAPL"))[:24]
         timeframe = str(data.get("timeframe", "1D"))[:12]
         messages = core.Handler.validate_chat(data.get("messages"))
-        answer, model = core.ask_chat(symbol, timeframe, messages, data.get("context"))
+        answer, model = await asyncio.to_thread(core.ask_chat, symbol, timeframe, messages, data.get("context"))
         return {"reply": answer, "model": model}
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)

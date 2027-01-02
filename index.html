@@ -283,7 +283,7 @@ document.querySelector("#chat-form").addEventListener("submit",async event=>{
     pending.textContent=cleanAssistantText(data.reply);
     document.querySelector("#chat-model").textContent=displayModelName(data.model);
   }catch(error){
-    pending.textContent="Tidak berhasil: "+(error.message||"koneksi OpenRouter gagal.");
+    pending.textContent="Tidak berhasil: "+(error.message==="Failed to fetch"?"server aplikasi tidak merespons. Coba refresh; bila terulang, periksa Runtime Logs Vercel.":error.message||"koneksi OpenRouter gagal.");
     chatHistory.pop();
   }finally{send.disabled=false;send.textContent="Kirim";chatLog.scrollTop=chatLog.scrollHeight;chatInput.focus()}
 });
