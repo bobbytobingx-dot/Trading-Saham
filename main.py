@@ -872,7 +872,9 @@ def request_model(messages):
         if candidate not in candidates:
             candidates.append(candidate)
     last_problem = "Provider tidak memberikan teks jawaban."
-    for candidate in candidates[:2]:
+    # OpenRouter can route through the `models` fallback list in one request.
+    # A second serial request often outlives a Vercel function invocation.
+    for candidate in candidates[:1]:
         fallback_models = [item for item in candidates if item != candidate]
         payload_data = {"model": candidate, "temperature": 0.2, "max_tokens": 3200,
                         "messages": messages}
@@ -885,7 +887,7 @@ def request_model(messages):
             "X-Title": "Tobingview US Market Terminal",
         }, method="POST")
         try:
-            with urlopen(req, timeout=16) as response:
+            with urlopen(req, timeout=12) as response:
                 data = json.loads(response.read().decode("utf-8"))
         except HTTPError as exc:
             detail = exc.read(1800).decode("utf-8", "replace")
@@ -1636,6 +1638,12 @@ def ask_chat(symbol, timeframe, messages, client_context=None):
             market = json.dumps(compact_market_snapshot(snapshot), ensure_ascii=False, separators=(",", ":"))
         except (RuntimeError, ValueError) as exc:
             market = f"Data pasar otomatis tidak tersedia: {exc}. Jangan mengarang angka."
+    latest_question = messages[-1]["content"].lower()
+    asks_entry_exit = any(word in latest_question for word in (
+        "kapan masuk", "kapan keluar", "harga masuk", "harga keluar", "masuk dan keluar",
+        "entry", "exit", "in and out", "buy and sell", "stop loss", "target harga"))
+    if snapshot and asks_entry_exit:
+        return build_entry_exit_answer(snapshot), "Data lokal | entry/exit bersyarat"
     today = datetime.now(timezone.utc).date().isoformat()
     briefing = client_context.get("briefing") if isinstance(client_context.get("briefing"), dict) else BRIEFING_CACHE.get("payload") or {"items": []}
     calendar = client_context.get("calendar") if isinstance(client_context.get("calendar"), dict) else ECON_CACHE.get("payload") or {"events": []}
@@ -1660,7 +1668,9 @@ def ask_chat(symbol, timeframe, messages, client_context=None):
                        "tidak bisa memprediksi")
     latest_question = messages[-1]["content"].lower()
     asks_near_term = any(word in latest_question for word in ("januari", "january", "1 bulan", "sebulan", "bulan depan"))
-    asks_entry_exit = any(word in latest_question for word in ("kapan masuk", "kapan keluar", "entry", "exit", "stop loss", "target harga"))
+    asks_entry_exit = any(word in latest_question for word in (
+        "kapan masuk", "kapan keluar", "harga masuk", "harga keluar", "masuk dan keluar",
+        "entry", "exit", "in and out", "buy and sell", "stop loss", "target harga"))
     if snapshot and any(marker in answer.lower() for marker in refusal_markers):
         if asks_near_term:
             answer = build_near_term_outlook(snapshot, "Januari 2027" if "2027" in latest_question else "horizon satu bulan yang diminta")
