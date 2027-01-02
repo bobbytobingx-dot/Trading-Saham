@@ -1485,7 +1485,8 @@ def is_broad_market_question(question):
     q = question.lower()
     cues = ("saham apa", "saham yang", "saham mana", "berpotensi naik", "potensi naik", "top stock",
             "stock picks", "market scan", "scan market", "bandingkan saham", "watchlist", "market hari ini",
-            "pasar saham", "sektor apa", "apa yang naik")
+            "pasar saham", "sektor apa", "apa yang naik", "us market", "in and out", "masuk dan keluar",
+            "entry dan exit", "entry exit", "saham mana yang cocok", "saham apa yang cocok")
     if not any(cue in q for cue in cues):
         return False
     with connect_db() as db:
@@ -1524,27 +1525,34 @@ def get_watchlist_monitoring():
             "sample_size": len(returns)}, "errors": errors, "updated_at": datetime.now(timezone.utc).isoformat()}
 
 
-def build_market_scan_answer(items, errors, briefing=None):
-    scored = []
-    for row in items:
-        close, ema20, ema50 = row.get("close"), row.get("ema20"), row.get("ema50")
-        rsi, ret5, macd = row.get("rsi14"), row.get("return_5d_pct"), row.get("macd_histogram")
-        checks = [ret5 is not None and ret5 > 0, close is not None and ema20 is not None and close > ema20,
-                  close is not None and ema50 is not None and close > ema50, macd is not None and macd > 0,
-                  rsi is not None and 50 <= rsi <= 70]
-        score = sum(checks)
-        scored.append((score, row))
-    scored.sort(key=lambda item: (item[0], item[1].get("return_5d_pct") or -999), reverse=True)
-    lines = ["Pemindaian watchlist lokal | ticker diperingkat dari data teknikal terbaru yang tersedia. Ini kandidat untuk diteliti, bukan sinyal beli."]
-    for score, row in scored[:8]:
-        lines.append(f"{row['ticker']} | close {row.get('close')} USD per {row.get('as_of')} | return 5 sesi {row.get('return_5d_pct')}% | RSI14 {row.get('rsi14')} | MACD hist {row.get('macd_histogram')} | close vs EMA20/50 {row.get('close')}/{row.get('ema20')}/{row.get('ema50')} | skor momentum {score}/5 | status aturan {row.get('signal')} | support/resistance {row.get('support')}/{row.get('resistance')}.")
+def build_market_scan_answer(items, errors, briefing=None, model=None, question=""):
+    model = model or {}
+    requested_date = re.search(r"\b(?:0?[1-9]|[12][0-9]|3[01])\s+(?:jan(?:uary|uari)?|feb(?:ruary|ruari)?|mar(?:ch|et)?|apr(?:il)?|mei|may|jun(?:e|i)?|jul(?:y|i)?|aug(?:ust|ustus)?|sep(?:tember)?|okt(?:ober)?|oct(?:ober)?|nov(?:ember)?|des(?:ember)?|dec(?:ember)?)\s+20\d{2}\b", question, re.I) if question else None
+    scored = sorted(items, key=lambda row: (row.get("predicted_return_1d_pct", -999),
+                                            row.get("momentum_score", 0), row.get("return_5d_pct", -999)), reverse=True)
+    date_note = f" Permintaan tanggal {requested_date.group(0)}; horizon model tetap satu sesi dari tanggal snapshot, jadi cocokkan tanggal target dengan kalender bursa AS." if requested_date else ""
+    lines = [f"Pemindaian US market untuk sesi berikutnya berdasarkan {len(items)} ticker watchlist.{date_note} Kandidat diurutkan memakai pooled Ridge ML untuk estimasi return 1 sesi, dengan indikator teknikal sebagai konteks. Ini estimasi model, bukan kepastian atau instruksi transaksi."]
+    if model.get("available"):
+        lines.append(f"Model: {model.get('algorithm')}. Data latih {model.get('training_samples')} observasi lintas ticker; walk-forward MAE {model.get('walk_forward_mae_pct')}% vs baseline rata-rata {model.get('baseline_mae_pct')}% ({'lebih rendah' if model.get('beats_baseline') else 'tidak lebih rendah'} dari baseline). MAE adalah error historis rata-rata, bukan peluang benar.")
+    else:
+        lines.append("Model ML belum memiliki cukup observasi bersih untuk menghasilkan estimasi; ranking teknikal di bawah hanya konteks sementara.")
+    lines.append("Rencana entry/exit berikut bersyarat untuk setup long: entry hanya setelah daily close menembus resistance 20 sesi dan volume mencapai minimal 1.2x rata-rata 20 sesi. Stop referensi = trigger − 1.5×ATR14; target referensi = 2R. Jika syarat tidak terjadi, statusnya WAIT. Harga trigger bukan janji fill.")
+    for rank, row in enumerate(scored[:8], 1):
+        predicted = row.get("predicted_return_1d_pct")
+        predicted_close = row.get("predicted_close_1d")
+        volume = row.get("volume_vs_20d")
+        trigger, stop, target = row.get("entry_trigger"), row.get("stop_reference"), row.get("target_2r")
+        eligible = (trigger is not None and volume is not None and volume >= 1.2 and
+                    row.get("close", 0) > row.get("resistance", float("inf")))
+        status = "BREAKOUT CONFIRMED (cek close/volume)" if eligible else "WAIT — breakout belum terkonfirmasi"
+        lines.append(f"{rank}. {row['ticker']} | close {row.get('close')} USD ({row.get('as_of')}) | ML next-session {predicted}% / estimasi close {predicted_close} USD | return 5 sesi {row.get('return_5d_pct')}% | RSI14 {row.get('rsi14')} | volume {volume}x rata-rata | support/resistance {row.get('support')}/{row.get('resistance')} | entry trigger {trigger} | stop {stop} | target 2R {target} | {status}.")
     if errors:
         lines.append("Sebagian ticker gagal diambil: " + "; ".join(errors) + ".")
     if briefing:
         recent = briefing.get("items", [])[:4]
         if recent:
             lines.append("Headline terbaru untuk konteks: " + "; ".join(item.get("title", "") + " (" + item.get("publisher", "sumber") + ", " + item.get("published", "waktu tidak tersedia") + ")" for item in recent) + ".")
-    lines.append(f"Menampilkan {min(8, len(scored))} kandidat teratas dari {len(scored)} ticker yang dipindai per tanggal data pada baris masing-masing. Skor hanya heuristik: return 5 sesi positif, harga di atas EMA20/EMA50, MACD histogram positif, RSI 50-70. Ini bukan prediksi tanggal 4 Januari atau instruksi beli; periksa katalis, likuiditas, valuasi, dan risiko.")
+    lines.append("Waktu ‘in’ dan ‘out’ tidak bisa dipastikan dari candle harian. Model ini hanya memproyeksikan satu sesi berikutnya; exit simulasi memakai stop/target atau aturan tren setelah posisi terpicu. Cek kalender sesi AS, berita, spread, gap, slippage, dan ukuran risiko akun sebelum keputusan. Bila MAE model lebih buruk dari baseline, perlakukan prediksi ML sebagai sinyal lemah.")
     return "\n\n".join(lines)
 
 
@@ -1563,6 +1571,7 @@ def get_market_scan_dataset(force=False):
     if frame is None or frame.empty:
         raise RuntimeError("Yahoo Finance belum mengembalikan candle untuk pemindaian watchlist.")
     snapshots = []
+    historical_bars = {}
     for symbol in symbols:
         try:
             if getattr(frame.columns, "nlevels", 1) > 1:
@@ -1577,6 +1586,7 @@ def get_market_scan_dataset(force=False):
             close = bars["Close"].dropna().astype(float)
             if len(close) < 60:
                 continue
+            historical_bars[symbol] = bars
             volume = bars["Volume"].reindex(close.index).dropna().astype(float) if "Volume" in bars else pd.Series(dtype=float)
             ema20 = close.ewm(span=20, adjust=False).mean()
             ema50 = close.ewm(span=50, adjust=False).mean()
@@ -1593,6 +1603,14 @@ def get_market_scan_dataset(force=False):
             volume_ratio = float(volume.iloc[-1]) / avg_volume if avg_volume else None
             support = round(float(bars["Low"].reindex(close.index).tail(20).min()), 2) if "Low" in bars else None
             resistance = round(float(bars["High"].reindex(close.index).tail(20).max()), 2) if "High" in bars else None
+            if all(column in bars for column in ("High", "Low")):
+                high = bars["High"].reindex(close.index).astype(float)
+                low = bars["Low"].reindex(close.index).astype(float)
+                previous = close.shift(1)
+                true_range = pd.concat([high - low, (high - previous).abs(), (low - previous).abs()], axis=1).max(axis=1)
+                atr14 = float(true_range.tail(14).mean())
+            else:
+                atr14 = None
             rsi_last = round(float(rsi.iloc[-1]), 1) if pd.notna(rsi.iloc[-1]) else None
             hist = round(float(macd.iloc[-1] - signal.iloc[-1]), 3)
             ema20_last, ema50_last = round(float(ema20.iloc[-1]), 2), round(float(ema50.iloc[-1]), 2)
@@ -1603,17 +1621,99 @@ def get_market_scan_dataset(force=False):
                               "ema20": ema20_last, "ema50": ema50_last, "rsi14": rsi_last,
                               "macd_histogram": hist,
                               "volume_vs_20d": round(volume_ratio, 2) if volume_ratio is not None else None,
-                              "support": support, "resistance": resistance, "momentum_score": sum(checks),
+                              "support": support, "resistance": resistance,
+                              "atr14": round(atr14, 2) if atr14 is not None else None, "momentum_score": sum(checks),
                               "signal": "NO ENTRY SIGNAL" if resistance is None or latest <= resistance else "BREAKOUT WATCH"})
         except Exception:
             continue
     if not snapshots:
         raise RuntimeError("Data OHLC tersedia, tetapi belum cukup sesi untuk menghitung indikator watchlist.")
-    snapshots.sort(key=lambda row: (row["momentum_score"], row["return_5d_pct"]), reverse=True)
+    model = fit_market_panel_model(historical_bars)
+    predictions = {row["ticker"]: row for row in model.get("predictions", [])}
+    for row in snapshots:
+        prediction = predictions.get(row["ticker"], {})
+        row.update({key: value for key, value in prediction.items() if key != "ticker"})
+        atr = row.get("atr14")
+        trigger = (row["resistance"] + 0.01) if row.get("resistance") is not None else None
+        if trigger is not None and atr is not None:
+            risk = 1.5 * atr
+            row["entry_trigger"] = round(trigger, 2)
+            row["stop_reference"] = round(trigger - risk, 2)
+            row["target_2r"] = round(trigger + 2 * risk, 2)
+    snapshots.sort(key=lambda row: (row.get("predicted_return_1d_pct", -999), row["momentum_score"], row["return_5d_pct"]), reverse=True)
     payload = {"items": snapshots, "as_of": max(row["as_of"] for row in snapshots),
+               "model": {key: value for key, value in model.items() if key != "predictions"},
                "updated_at": datetime.now(timezone.utc).isoformat()}
     MARKET_SCAN_CACHE.update({"expires": now + 300, "payload": payload})
     return payload
+
+
+def fit_market_panel_model(bars_by_ticker):
+    """One-session pooled ridge model with chronological walk-forward validation."""
+    import numpy as np
+    import pandas as pd
+    samples, latest_rows, all_dates = [], [], set()
+    for ticker, bars in bars_by_ticker.items():
+        close = bars["Close"].dropna().astype(float)
+        if len(close) < 60:
+            continue
+        log_close = np.log(close)
+        returns = log_close.diff()
+        ema20, ema50 = close.ewm(span=20, adjust=False).mean(), close.ewm(span=50, adjust=False).mean()
+        gains = close.diff().clip(lower=0).rolling(14).mean()
+        losses = -close.diff().clip(upper=0).rolling(14).mean()
+        rsi = 100 - 100 / (1 + gains / losses.replace(0, np.nan))
+        macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+        macd_hist = macd - macd.ewm(span=9, adjust=False).mean()
+        volume = bars["Volume"].reindex(close.index).astype(float) if "Volume" in bars else pd.Series(index=close.index, dtype=float)
+        volume_ratio = volume / volume.rolling(20).mean() - 1
+        features = pd.DataFrame({"ret1": returns, "ret5": log_close.diff(5), "ret20": log_close.diff(20),
+                                 "vol20": returns.rolling(20).std(), "rsi": rsi / 100 - .5,
+                                 "ema20_gap": close / ema20 - 1, "ema50_gap": close / ema50 - 1,
+                                 "macd_pct": macd_hist / close, "volume_ratio": volume_ratio}, index=close.index)
+        target = log_close.shift(-1) - log_close
+        clean = pd.concat([features, target.rename("target")], axis=1).replace([np.inf, -np.inf], np.nan)
+        for index, record in clean.iterrows():
+            if record.notna().all():
+                values = record[features.columns].to_numpy(dtype=float)
+                samples.append((index, ticker, values, float(record["target"])))
+                all_dates.add(index)
+        latest = features.iloc[-1].replace([np.inf, -np.inf], np.nan)
+        if latest.notna().all():
+            latest_rows.append((ticker, close.index[-1], latest.to_numpy(dtype=float), float(close.iloc[-1])))
+    if len(samples) < 200 or not latest_rows:
+        return {"algorithm": "pooled ridge regression, next-session return", "available": False,
+                "training_samples": len(samples), "predictions": []}
+    ordered_dates = sorted(all_dates)
+    validation_start = ordered_dates[max(1, len(ordered_dates) - 10)]
+    # Leave a one-session embargo: a training target must not overlap the first
+    # validation close when it represents the following session's return.
+    train_cutoff = ordered_dates[max(0, len(ordered_dates) - 11)]
+    train = [row for row in samples if row[0] < train_cutoff]
+    validation = [row for row in samples if row[0] >= validation_start]
+    def fit_predict(train_rows, test_x):
+        x = np.vstack([row[2] for row in train_rows]); y = np.asarray([row[3] for row in train_rows])
+        mean, scale = x.mean(axis=0), x.std(axis=0)
+        scale[scale < 1e-10] = 1
+        design = np.column_stack([np.ones(len(x)), (x - mean) / scale])
+        penalty = np.eye(design.shape[1]) * 4.0; penalty[0, 0] = 0
+        coeff = np.linalg.solve(design.T @ design + penalty, design.T @ y)
+        return (np.column_stack([np.ones(len(test_x)), (test_x - mean) / scale]) @ coeff)
+    actual = np.asarray([row[3] for row in validation])
+    predicted = fit_predict(train, np.vstack([row[2] for row in validation])) if validation else np.asarray([])
+    baseline_value = float(np.mean([row[3] for row in train]))
+    model_mae = float(np.mean(np.abs(predicted - actual)) * 100) if len(actual) else None
+    baseline_mae = float(np.mean(np.abs(baseline_value - actual)) * 100) if len(actual) else None
+    full_predictions = fit_predict(samples, np.vstack([row[2] for row in latest_rows]))
+    predictions = [{"ticker": row[0], "predicted_return_1d_pct": round((math.exp(float(value)) - 1) * 100, 3),
+                    "predicted_close_1d": round(row[3] * math.exp(float(value)), 2)}
+                   for row, value in zip(latest_rows, full_predictions)]
+    return {"algorithm": "pooled ridge regression, next-session log return; features: momentum, volatility, RSI, EMA distance, MACD, volume",
+            "available": True, "training_samples": len(samples), "validation_observations": len(validation),
+            "walk_forward_mae_pct": round(model_mae, 3) if model_mae is not None else None,
+            "baseline_mae_pct": round(baseline_mae, 3) if baseline_mae is not None else None,
+            "beats_baseline": bool(model_mae < baseline_mae) if model_mae is not None and baseline_mae is not None else None,
+            "predictions": predictions}
 
 
 def ask_market_scan(question, timeframe):
@@ -1621,7 +1721,7 @@ def ask_market_scan(question, timeframe):
         scan = get_market_scan_dataset()
     except Exception as exc:
         return "Data pemindaian pasar belum bisa dimuat: " + str(exc)[:180], "Data lokal | market scan"
-    return build_market_scan_answer(scan["items"], [], None), "Data lokal | scan " + scan["as_of"]
+    return build_market_scan_answer(scan["items"], [], None, scan.get("model"), question), "Data lokal | ML scan " + scan["as_of"]
 
 def ask_chat(symbol, timeframe, messages, client_context=None):
     latest_question = messages[-1]["content"]
