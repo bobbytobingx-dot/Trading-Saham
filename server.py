@@ -104,7 +104,13 @@ async def chat(request: Request):
         timeframe = str(data.get("timeframe", "1D"))[:12]
         messages = core.Handler.validate_chat(data.get("messages"))
         answer, model = await asyncio.to_thread(core.ask_chat, symbol, timeframe, messages, data.get("context"))
-        return {"reply": answer, "model": model}
+        latest_question = messages[-1]["content"] if messages else ""
+        topic = core.detect_commodity_topic(latest_question)
+        chart = None
+        if topic and topic.get("symbol") == "CL=F" and any(term in latest_question.lower() for term in ("tahun", "year", "quartal", "kuartal", "q1", "q2", "proyeksi", "prediksi", "analisa", "analisis")):
+            commodity = await asyncio.to_thread(core.get_commodity_snapshot, topic)
+            chart = core.build_oil_quarter_chart(commodity)
+        return {"reply": answer, "model": model, "chart": chart}
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     except RuntimeError as exc:

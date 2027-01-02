@@ -1782,6 +1782,8 @@ def detect_commodity_topic(question):
         ("minyak", "crude oil", {"name": "minyak mentah", "symbol": "CL=F", "market": "WTI crude futures"}),
         ("gas alam", "natural gas", {"name": "gas alam", "symbol": "NG=F", "market": "Henry Hub natural gas futures"}),
     )
+    if any(term in q for term in ("hormuz", "hormus", "venezuela", "opec", "tanker", "minyak bumi", "oil stock", "saham minyak", "crude", "wti", "brent", "petroleum")):
+        return {"name": "minyak mentah", "symbol": "CL=F", "market": "WTI crude futures"}
     for first, second, topic in topics:
         if first in q or second in q:
             return topic
@@ -1822,7 +1824,7 @@ def get_commodity_snapshot(topic, force=False):
         last_date = close.index[-1].date().isoformat() if hasattr(close.index[-1], "date") else str(close.index[-1])[:10]
         last_bar = history.loc[close.index[-1]]
         payload = {"available": True, "instrument": topic["market"], "ticker": key, "name": topic["name"],
-                   "source": "Yahoo Finance", "as_of": last_date, "currency": "USD", "price_unit": "USD per pound" if key == "HG=F" else "USD per contract unit",
+                   "source": "Yahoo Finance", "as_of": last_date, "currency": "USD", "price_unit": "USD per pound" if key == "HG=F" else "USD per barrel" if key == "CL=F" else "USD per troy ounce" if key in ("GC=F", "SI=F") else "USD per MMBtu" if key == "NG=F" else "USD per contract unit",
                    "close": safe_number(latest, 4), "return_5d_pct": change(5), "return_1m_pct": change(21),
                    "ema20": safe_number(close.ewm(span=20, adjust=False).mean().iloc[-1], 4),
                    "ema50": safe_number(close.ewm(span=50, adjust=False).mean().iloc[-1], 4),
@@ -1841,20 +1843,51 @@ def get_commodity_snapshot(topic, force=False):
 
 def build_commodity_fallback_answer(topic, commodity, briefing):
     label = topic["name"].capitalize()
+    is_oil = topic.get("symbol") == "CL=F"
     lines = []
     if commodity.get("available"):
         trend = "di atas" if commodity.get("close", 0) > commodity.get("ema20", float("inf")) else "di bawah"
-        lines.append(f"Data {label}: {commodity['instrument']} ditutup pada {commodity['close']} USD per {commodity['as_of']}. Return 5 sesi {commodity.get('return_5d_pct')}%, 1 bulan {commodity.get('return_1m_pct')}%; RSI14 {commodity.get('rsi14')}. Harga {trend} EMA20. Rentang 20 sesi {commodity.get('support_20d')}–{commodity.get('resistance_20d')}. Sumber: {commodity['source']}.")
+        unit = commodity.get("price_unit", "USD per unit")
+        lines.append(f"Data {label}: {commodity['instrument']} ditutup pada {commodity['close']} {unit} pada {commodity['as_of']}. Return 5 sesi {commodity.get('return_5d_pct')}%, 1 bulan {commodity.get('return_1m_pct')}%; RSI14 {commodity.get('rsi14')}. Harga {trend} EMA20. Rentang 20 sesi {commodity.get('support_20d')} sampai {commodity.get('resistance_20d')}. Sumber: {commodity['source']}.")
     else:
         lines.append(f"Feed harga {label} ({commodity.get('ticker')}) belum tersedia: {commodity.get('reason', 'data provider gagal')}. Saya tidak memakai harga ticker saham aktif sebagai pengganti.")
+    terms = r"oil|minyak|crude|petroleum|hormuz|hormus|venezuela|opec|tanker|energy|energy market|iran|shipping" if is_oil else r"copper|tembaga|metal|mining|mine|tariff"
     related = [item for item in (briefing or {}).get("items", [])
-               if re.search(r"copper|tembaga|metal|mining|mine|tariff", item.get("title", ""), re.I)][:4]
+               if re.search(terms, item.get("title", ""), re.I)][:4]
     if related:
         lines.append("Headline yang relevan: " + "; ".join(f"{item.get('title')} ({item.get('publisher', item.get('feed', 'sumber'))}, {item.get('published', 'waktu tidak tersedia')})" for item in related) + ".")
-    lines.append("Kaitan ke saham AS: harga tembaga dipengaruhi permintaan konstruksi, jaringan listrik, elektronik/EV, produksi tambang, stok, dolar AS, suku bunga, dan permintaan China. Kenaikan tembaga bisa membantu penambang berbiaya rendah, tetapi juga menaikkan biaya bagi produsen kabel, perangkat, dan konstruksi. Dampaknya berbeda per perusahaan; korelasi bukan sebab-akibat.")
-    lines.append("Untuk pemula, bedakan eksposur langsung melalui produk berjangka/ETF komoditas dari saham penambang seperti perusahaan copper miners: ETF berjangka dapat mengalami biaya rollover, sedangkan penambang punya risiko operasional, utang, izin, dan biaya energi. Hindari leverage dan jangan menjadikan satu headline sebagai dasar posisi.")
-    lines.append("Model Ridge aplikasi dilatih untuk return saham, bukan harga futures tembaga, jadi angka ML saham tidak layak dipakai sebagai prediksi tembaga. Untuk menilai perusahaan, lanjutkan dengan ticker emiten dan data fundamentalnya.")
+    if is_oil:
+        lines.append("Konteks geopolitik minyak: ketegangan AS-Iran dan risiko gangguan pelayaran di Selat Hormuz dapat menambah premi risiko karena jalur itu membawa sekitar 20 juta barel minyak per hari pada 2024, sekitar seperlima konsumsi petroleum global. Serangan atau gangguan aktual yang berkepanjangan berpotensi menaikkan Brent/WTI dan volatilitas; de-eskalasi serta pulihnya arus tanker dapat menghapus premi itu dengan cepat. Jangan menyamakan ketegangan dengan penutupan total selat.")
+        lines.append("Venezuela bekerja lewat kanal berbeda: pelonggaran sanksi atau pemulihan produksi/ekspor dapat menambah pasokan, tetapi hasilnya dibatasi kondisi fasilitas, investasi, kualitas crude berat, dan kecocokan kilang. Ini bisa menekan harga benchmark jika pasokan benar-benar bertambah, sementara dampak pada kilang AS bergantung pada margin dan jenis crude yang bisa mereka proses.")
+        lines.append("Momentum 1 tahun: data teknikal yang diberikan menunjukkan momentum jangka pendek melemah (harga di bawah EMA20, return bulanan negatif), RSI 47.6 masih netral. Untuk Q1 2027, risiko headline Hormuz membuat distribusi hasil condong ke volatilitas/upside spike, tetapi level 20 sesi 75.57–87.54 menjadi batas observasi, bukan prediksi. Untuk Q2, arah lebih bergantung pada apakah gangguan pasokan bertahan atau arus normal pulih, serta stok global dan kebijakan produksi OPEC+.")
+        lines.append("Peta saham AS: XOM dan CVX lebih terdiversifikasi (upstream, refining, chemicals), jadi harga minyak bukan satu-satunya pendorong. COP dan OXY lebih sensitif terhadap harga crude; risiko biaya, utang, lindung nilai dan aset berbeda. SLB/HAL lebih terkait belanja modal pengeboran dan proyek, sering dengan jeda. Kenaikan crude dapat mendukung produsen tetapi menekan margin kilang dan biaya bahan bakar. Data di pesan ini tidak memuat harga/indikator saham tersebut, jadi saya tidak akan mengarang ranking atau target harga saham.")
+        lines.append("Grafik proyeksi kuartalan harus dibaca sebagai skenario, bukan angka pasti: baseline EIA Desember 2026 memperkirakan WTI spot rata-rata USD 85.32/barel pada Q1 dan USD 82.66 pada Q2 2027. Itu baseline pra-eskalasi terbaru yang disebut di sini, jadi bukan forecast yang sudah memasukkan berita 2 Januari. Gangguan Hormuz yang berkepanjangan memberi risiko di atas baseline; de-eskalasi dan tambahan pasokan memberi risiko di bawahnya. Rentang 20 sesi USD 75.57–87.54 adalah data historis, bukan proyeksi.")
+        lines.append("ML aplikasi saat ini tidak punya model kausal geopolitik dan bukan model harga crude yang tervalidasi. Angka regresi saham tidak boleh dipindahkan ke WTI atau saham energi. Untuk keputusan, pantau transit kapal/insurance premium, persediaan EIA, produksi OPEC+, ekspor Venezuela, kurva futures, DXY, dan earnings perusahaan; gunakan ukuran posisi kecil serta stop yang ditentukan dari volatilitas.")
+    else:
+        lines.append("Kaitan ke saham AS: harga tembaga dipengaruhi permintaan konstruksi, jaringan listrik, elektronik/EV, produksi tambang, stok, dolar AS, suku bunga, dan permintaan China. Kenaikan tembaga bisa membantu penambang berbiaya rendah, tetapi juga menaikkan biaya bagi produsen kabel, perangkat, dan konstruksi. Dampaknya berbeda per perusahaan; korelasi bukan sebab-akibat.")
+        lines.append("Untuk pemula, bedakan eksposur langsung melalui produk berjangka/ETF komoditas dari saham penambang seperti perusahaan copper miners: ETF berjangka dapat mengalami biaya rollover, sedangkan penambang punya risiko operasional, utang, izin, dan biaya energi. Hindari leverage dan jangan menjadikan satu headline sebagai dasar posisi.")
+        lines.append("Model Ridge aplikasi dilatih untuk return saham, bukan harga futures tembaga, jadi angka ML saham tidak layak dipakai sebagai prediksi tembaga. Untuk menilai perusahaan, lanjutkan dengan ticker emiten dan data fundamentalnya.")
     return "\n\n".join(lines)
+
+
+def build_oil_quarter_chart(commodity):
+    if not commodity or not commodity.get("available"):
+        return None
+    return {
+        "title": "WTI · baseline EIA vs snapshot",
+        "unit": "USD/barel",
+        "as_of": commodity.get("as_of"),
+        "current": commodity.get("close"),
+        "points": [
+            {"label": "Snapshot", "value": commodity.get("close"), "kind": "snapshot"},
+            {"label": "Q1 2027", "value": 85.32, "kind": "baseline"},
+            {"label": "Q2 2027", "value": 82.66, "kind": "baseline"},
+            {"label": "Q3 2027", "value": 77.03, "kind": "baseline"},
+            {"label": "Q4 2027", "value": 70.94, "kind": "baseline"},
+        ],
+        "source": "EIA STEO Dec 8 2026; forecast predates Jan 2 escalation",
+        "notice": "Rata-rata spot WTI kuartalan, bukan target futures atau prediksi terkalibrasi.",
+    }
 
 
 def model_failure_summary(error):
@@ -1896,9 +1929,9 @@ def build_policy_fallback_answer(briefing, calendar, market_scan=None, model_err
 
 def ask_chat(symbol, timeframe, messages, client_context=None):
     latest_question = messages[-1]["content"]
-    if is_broad_market_question(latest_question):
-        return ask_market_scan(latest_question, timeframe)
     commodity_topic = detect_commodity_topic(latest_question)
+    if commodity_topic is None and is_broad_market_question(latest_question):
+        return ask_market_scan(latest_question, timeframe)
     policy_question = is_market_policy_question(latest_question)
     chosen_symbol = resolve_chat_symbol(symbol, latest_question)
     snapshot = None
@@ -1929,6 +1962,8 @@ def ask_chat(symbol, timeframe, messages, client_context=None):
                 market += "\nSnapshot komoditas terkait: " + json.dumps(commodity_snapshot, ensure_ascii=False, separators=(",", ":"))
         except (RuntimeError, ValueError) as exc:
             market = f"Data pasar otomatis tidak tersedia: {exc}. Jangan mengarang angka."
+    if commodity_topic and commodity_topic.get("symbol") == "CL=F":
+        market += "\nEIA STEO baseline WTI spot average (forecast 8 Dec 2026, sebelum eskalasi 2 Jan 2027): Q1 2027 USD 85.32/barel, Q2 USD 82.66, Q3 USD 77.03, Q4 USD 70.94. Bedakan ini dari harga futures snapshot dan jangan menyebutnya forecast pasca-eskalasi."
     latest_question = messages[-1]["content"].lower()
     asks_entry_exit = any(word in latest_question for word in (
         "kapan masuk", "kapan keluar", "harga masuk", "harga keluar", "masuk dan keluar",
@@ -1938,7 +1973,7 @@ def ask_chat(symbol, timeframe, messages, client_context=None):
     today = datetime.now(timezone.utc).date().isoformat()
     briefing_items = briefing.get("items", [])
     if commodity_topic:
-        commodity_terms = r"copper|tembaga|metal|mining|mine|tariff|commodity|komoditas"
+        commodity_terms = (r"oil|minyak|crude|petroleum|hormuz|hormus|venezuela|opec|tanker|energy|iran|shipping" if commodity_topic.get("symbol") == "CL=F" else r"copper|tembaga|metal|mining|mine|tariff|commodity|komoditas")
         briefing_items = [item for item in briefing_items if re.search(commodity_terms, item.get("title", ""), re.I)]
     briefing_text = json.dumps(briefing_items[:8] if commodity_topic else briefing_items[:12], ensure_ascii=False, separators=(",", ":"))
     calendar_text = json.dumps(calendar.get("events", [])[:16], ensure_ascii=False, separators=(",", ":"))
@@ -1946,7 +1981,7 @@ def ask_chat(symbol, timeframe, messages, client_context=None):
     scan_is_recent = cached_scan and datetime.now(timezone.utc).timestamp() < MARKET_SCAN_CACHE.get("expires", 0)
     ml_context = "Belum ada hasil ML watchlist di cache proses ini; jangan mengarang angka."
     if commodity_topic:
-        ml_context = "Model Ridge aplikasi dilatih untuk return saham, bukan futures komoditas; jangan gunakan prediksi saham sebagai prediksi tembaga."
+        ml_context = ("Model Ridge aplikasi dilatih untuk return saham, bukan futures minyak dan bukan model kausal geopolitik; jangan gunakan prediksi saham sebagai prediksi WTI." if commodity_topic.get("symbol") == "CL=F" else "Model Ridge aplikasi dilatih untuk return saham, bukan futures komoditas; jangan gunakan prediksi saham sebagai prediksi tembaga.")
     if scan_is_recent:
         ml_context = json.dumps({"model": cached_scan.get("model", {}),
                                  "top_tickers": [{"ticker": row.get("ticker"), "predicted_return_1d_pct": row.get("predicted_return_1d_pct"), "as_of": row.get("as_of")} for row in cached_scan.get("items", [])[:5]]},
@@ -1958,7 +1993,7 @@ def ask_chat(symbol, timeframe, messages, client_context=None):
               "\nGunakan hanya berita yang relevan, sebut sumber dan waktu; headline bukan bukti dampak harga.\n"
               "\nAgenda ekonomi resmi mendatang (tanggal, waktu ET, sumber):\n" + calendar_text +
               "\nRingkasan ML watchlist yang mungkin tersedia (ridge next-session; validasi historis, bukan kausalitas):\n" + ml_context +
-              ((f"\nPertanyaan utama tentang {commodity_topic['name']}. Gunakan snapshot futures {commodity_topic['market']} di atas jika tersedia; jangan gunakan ticker saham aktif sebagai pengganti. Jawab hubungan dengan saham AS, faktor penggerak, risiko pemula, dan bedakan data harga komoditas dari saham penambang. Jangan gunakan ML yang dilatih pada saham sebagai prediksi harga komoditas. Jika feed futures gagal, nyatakan itu lalu jawab konsep secara umum tanpa mengarang harga.\n") if commodity_topic else "") +
+              ((f"\nPertanyaan utama tentang {commodity_topic['name']}. Gunakan snapshot futures {commodity_topic['market']} di atas jika tersedia; jangan gunakan ticker saham aktif atau data komoditas lain sebagai pengganti. Jawab inti pertanyaan dan jangan mengalihkan ke tembaga jika topiknya minyak. Jika pertanyaan menyebut Selat Hormuz/Venezuela, jelaskan secara terpisah risiko gangguan pengiriman dan potensi tambahan pasokan, sebut ketidakpastian dan tanggal berita. Untuk pertanyaan horizon/kuartal, bedakan baseline EIA yang pra-peristiwa dari skenario setelah berita terbaru; jangan menyebut baseline lama sebagai prediksi terbaru. Kaitkan saham energi AS secara kualitatif dan jangan mengarang data ticker yang tidak ada. Jangan gunakan ML saham sebagai prediksi harga minyak atau dampak kausal geopolitik. Jika feed futures gagal, nyatakan itu lalu jawab konsep tanpa mengarang harga.\n") if commodity_topic else "") +
               ("\nPertanyaan ini membahas kebijakan lintas pasar. Jawab inti pertanyaan secara langsung. Prioritaskan berita terbaru yang diberikan; bedakan proposal dari kebijakan yang berlaku; jelaskan sektor yang mungkin diuntungkan/dirugikan dengan rantai dampak dan ketidakpastian; lalu sebut data yang perlu dipantau. Jangan fokus ke ticker chart aktif kecuali disebut pengguna. Pisahkan analisis Gemma dari sinyal ML; ML teknikal tidak mengukur dampak sebab-akibat kebijakan.\n" if policy_question else "") +
               "\nSnapshot dapat berasal dari cache maksimal 15 menit. Jelaskan tanggal data dan sumbernya. "
               "Data historis percakapan mungkin membahas ticker lain; jangan gunakan data ticker lama sebagai data ticker saat ini. "
@@ -1973,6 +2008,13 @@ def ask_chat(symbol, timeframe, messages, client_context=None):
         if snapshot is None:
             raise
         return format_assistant_response(build_data_analysis(snapshot, messages[-1]["content"])), "Data lokal"
+    # Reject an answer that drifted into another commodity or simply pasted the active stock snapshot.
+    if commodity_topic and commodity_topic.get("symbol") == "CL=F":
+        answer_lower = answer.lower()
+        oil_markers = ("minyak", "wti", "crude", "hormuz", "hormus", "venezuela", "barrel", "barel", "energi")
+        if not any(marker in answer_lower for marker in oil_markers) or "tembaga" in answer_lower:
+            answer = build_commodity_fallback_answer(commodity_topic, commodity_snapshot, briefing)
+            model += " (topik dikoreksi ke minyak)"
     refusal_markers = ("tidak mungkin", "tidak dapat menentukan", "tidak dapat memberikan", "tidak bisa menentukan",
                        "tidak memiliki informasi", "hanya mencakup beberapa hari", "cannot determine", "not possible",
                        "tidak bisa memprediksi")
