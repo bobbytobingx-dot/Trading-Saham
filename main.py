@@ -998,8 +998,10 @@ def build_data_analysis(snapshot, question=""):
     ml = snapshot.get("ml_forecast", {})
     validation = ml.get("walk_forward_validation", {})
     plan = snapshot.get("conditional_trade_plan", {})
+    history_sessions = (snapshot.get("daily_history") or {}).get("sessions")
+    history_label = f"{history_sessions} sesi harian" if history_sessions is not None else "jumlah sesi tidak tercantum dalam konteks"
     lines = [
-        f"Snapshot {snapshot.get('ticker')} per {snapshot.get('as_of')}: penutupan {price} {snapshot.get('currency', 'USD')}; riwayat {snapshot.get('daily_history', {}).get('sessions')} sesi harian.",
+        f"Snapshot {snapshot.get('ticker')} per {snapshot.get('as_of')}: penutupan {price} {snapshot.get('currency', 'USD')}; riwayat {history_label}.",
         f"Price action: candle O/H/L/C {candle.get('open')}/{candle.get('high')}/{candle.get('low')}/{candle.get('close')}; return 1 bulan {snapshot.get('returns_pct', {}).get('1m')}%; volume {action.get('volume_vs_20d_average')}x rata-rata. Harga {'di bawah' if ema20 is not None and price < ema20 else 'di atas'} EMA20, {'di bawah' if ema50 is not None and price < ema50 else 'di atas'} EMA50, dan {trend}.",
         f"Momentum: RSI14 {rsi}, MACD histogram {snapshot.get('macd', {}).get('histogram')}; support 20 sesi {action.get('range_20d_low')} dan resistance {action.get('range_20d_high')}. Order book {'tersedia hanya sebagai top of book' if snapshot.get('order_book', {}).get('available') else 'tidak tersedia'}; jangan simpulkan bid/ask dari volume.",
         f"Sinyal rule-based: {snapshot.get('entry_exit_dataset', {}).get('current_status')}. Trigger breakout bersyarat {plan.get('entry_trigger')}, stop referensi {plan.get('stop_reference')}, target 2R {plan.get('target_2R_reference')}; konfirmasi perlu daily close di atas trigger dan volume minimal 1.2x.",
