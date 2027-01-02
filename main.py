@@ -1754,10 +1754,24 @@ def is_market_policy_question(question):
     return any(term in q for term in policy_terms) and any(term in q for term in market_terms)
 
 
-def build_policy_fallback_answer(briefing, calendar, market_scan=None):
+def model_failure_summary(error):
+    text = str(error).lower()
+    if "429" in text or "rate-limit" in text or "rate limited" in text:
+        return "Provider model sedang terkena rate limit OpenRouter."
+    if "timed out" in text or "timeout" in text or "urlopen error" in text:
+        return "Provider model melewati batas waktu respons."
+    if "api key openrouter tidak ditemukan" in text:
+        return "OPENROUTER_API_KEY belum tersedia di environment deployment."
+    if "401" in text or "403" in text or "unauthorized" in text:
+        return "OpenRouter menolak kredensial atau akses model."
+    return "Provider model sementara gagal menyelesaikan permintaan."
+
+
+def build_policy_fallback_answer(briefing, calendar, market_scan=None, model_error=None):
     items = (briefing or {}).get("items", [])
     relevant = [item for item in items if item.get("category") in ("official", "politics")][:5]
-    lines = ["Gemma sedang tidak merespons, jadi ini ringkasan lokal sementara untuk pertanyaan kebijakan dan pasar."]
+    error_note = model_failure_summary(model_error) if model_error else "Gemma sedang tidak merespons."
+    lines = [error_note + " Ini ringkasan lokal sementara untuk pertanyaan kebijakan dan pasar."]
     if relevant:
         lines.append("Sumber berita terbaru yang tersedia:")
         for item in relevant:
@@ -1834,7 +1848,7 @@ def ask_chat(symbol, timeframe, messages, client_context=None):
         answer, model = request_model([{"role": "system", "content": system}, *(messages[-4:] if policy_question else messages[-6:])])
     except RuntimeError as exc:
         if policy_question:
-            return build_policy_fallback_answer(briefing, calendar, cached_scan), "Ringkasan lokal | OpenRouter sementara gagal"
+            return build_policy_fallback_answer(briefing, calendar, cached_scan, exc), "Ringkasan lokal | OpenRouter sementara gagal"
         if snapshot is None:
             raise
         return build_data_analysis(snapshot, messages[-1]["content"]), "Data lokal"
