@@ -377,6 +377,7 @@ async function refreshBriefing(force){
   catch(error){label.textContent="Feed belum tersedia: "+error.message;briefingRoot.textContent="Koneksi feed berita gagal. Coba Perbarui lagi."}
   finally{button.disabled=false;button.textContent="Perbarui"}
 }
+async function refreshResearchStatus(){try{const d=await fetch("/api/research/status").then(r=>r.json());const el=document.querySelector("#briefing-updated");const model=d.latest_ml_run;const ml=model?`; ML ${Number(model.training_rows).toLocaleString()} sampel · MAE ${model.metrics?.walk_forward_mae_pct??"-"}% · data ${model.history_from||"-"}–${model.history_to||"-"}`:"";el.textContent+=` | DB ${Number(d.price_history?.rows||0).toLocaleString()} candle / ${d.price_history?.tickers||0} ticker; ${Number(d.event_archive?.rows||0).toLocaleString()} berita; ${Number(d.macro_history?.rows||0).toLocaleString()} data makro${ml}`;}catch{}}
 document.querySelector("#briefing-refresh").onclick=()=>refreshBriefing(true);
 document.querySelectorAll("[data-briefing-filter]").forEach(button=>button.onclick=()=>{briefingFilter=button.dataset.briefingFilter;document.querySelectorAll("[data-briefing-filter]").forEach(x=>x.classList.toggle("active",x===button));renderBriefing()});
 refreshBriefing(false);setInterval(()=>refreshBriefing(false),600000);

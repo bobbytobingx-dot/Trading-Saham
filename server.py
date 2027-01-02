@@ -53,6 +53,17 @@ def clear_chat():
 def briefing(request: Request):
     return core.get_live_briefing(force=request.query_params.get("refresh") == "1")
 
+@app.get("/api/research/status")
+def research_status():
+    return core.get_research_dataset_status()
+
+@app.get("/api/research/history")
+def research_history(symbol: str = "", limit: int = 3200):
+    try:
+        return core.get_daily_price_history(symbol.split(":")[-1], limit)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
 @app.get("/api/overview")
 def overview():
     try:

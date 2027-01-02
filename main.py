@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import csv
+import hashlib
 import io
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -163,10 +164,127 @@ def init_db():
         db.execute("""CREATE TABLE IF NOT EXISTS provider_cache (
             provider TEXT NOT NULL, item_key TEXT NOT NULL, retrieved_at REAL NOT NULL, payload TEXT NOT NULL,
             PRIMARY KEY(provider,item_key))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS daily_price_history (
+            ticker TEXT NOT NULL, trade_date TEXT NOT NULL, open REAL, high REAL, low REAL,
+            close REAL NOT NULL, adj_close REAL, volume INTEGER, source TEXT NOT NULL,
+            fetched_at TEXT NOT NULL, PRIMARY KEY(ticker,trade_date))""")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_daily_price_date ON daily_price_history(trade_date)")
+        db.execute("""CREATE TABLE IF NOT EXISTS market_event_archive (
+            event_key TEXT PRIMARY KEY, title TEXT NOT NULL, publisher TEXT NOT NULL,
+            category TEXT NOT NULL, published_at TEXT, url TEXT, geography TEXT NOT NULL,
+            topic_tags TEXT NOT NULL, payload TEXT NOT NULL, fetched_at TEXT NOT NULL)""")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_event_published ON market_event_archive(published_at)")
+        db.execute("""CREATE TABLE IF NOT EXISTS macro_observation_history (
+            series TEXT NOT NULL, observation_date TEXT NOT NULL, value REAL NOT NULL,
+            fetched_at TEXT NOT NULL, source TEXT NOT NULL,
+            PRIMARY KEY(series,observation_date))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS ml_training_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, algorithm TEXT NOT NULL, training_rows INTEGER NOT NULL,
+            validation_rows INTEGER NOT NULL, history_from TEXT, history_to TEXT,
+            metrics TEXT NOT NULL, created_at TEXT NOT NULL)""")
         now = datetime.now(timezone.utc).isoformat()
         db.executemany("""INSERT OR IGNORE INTO watchlist
             (symbol,ticker,name,quote,change,up,is_default,created_at)
             VALUES (?,?,?,?,?,?,1,?)""", [(*row, now) for row in DEFAULT_WATCHLIST])
+
+
+def save_daily_price_history(ticker, history, source="Yahoo Finance"):
+    if history is None or history.empty or "Close" not in history.columns:
+        return 0
+    fetched = datetime.now(timezone.utc).isoformat()
+    records = []
+    for stamp, bar in history.iterrows():
+        close = safe_number(bar.get("Close"), 6)
+        if close is None or close <= 0:
+            continue
+        trade_date = stamp.date().isoformat() if hasattr(stamp, "date") else str(stamp)[:10]
+        records.append((ticker.upper(), trade_date, safe_number(bar.get("Open"), 6),
+                        safe_number(bar.get("High"), 6), safe_number(bar.get("Low"), 6), close,
+                        safe_number(bar.get("Adj Close"), 6),
+                        int(bar.get("Volume")) if safe_number(bar.get("Volume")) is not None else None,
+                        source, fetched))
+    if not records:
+        return 0
+    with connect_db() as db:
+        db.executemany("""INSERT INTO daily_price_history
+            (ticker,trade_date,open,high,low,close,adj_close,volume,source,fetched_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(ticker,trade_date) DO UPDATE SET open=excluded.open,high=excluded.high,
+            low=excluded.low,close=excluded.close,adj_close=excluded.adj_close,volume=excluded.volume,
+            source=excluded.source,fetched_at=excluded.fetched_at""", records)
+    return len(records)
+
+
+def market_event_tags(title, category=""):
+    text = (str(title) + " " + str(category)).lower()
+    groups = {
+        "monetary_policy": r"fed|fomc|interest rate|rate cut|rate hike|monetary policy",
+        "inflation": r"inflation|cpi|ppi|price index",
+        "labor": r"employment|jobs report|payroll|unemployment|wage|strike|labor",
+        "growth": r"gdp|growth|recession|economic activity",
+        "trade_policy": r"tariff|trade|import|export|customs",
+        "geopolitics": r"war|conflict|strike|invasion|missile|geopolitic|sanction|embargo",
+        "energy": r"oil|crude|gas|energy|opec|hormuz|tanker|pipeline",
+        "politics": r"white house|president|congress|senate|election|executive order|regulation|policy",
+        "social": r"protest|demonstration|unrest|walkout|boycott|violence",
+        "markets": r"stock|equity|market|earnings|guidance|investor",
+    }
+    return [name for name, pattern in groups.items() if re.search(pattern, text)]
+
+
+def persist_market_events(items):
+    fetched = datetime.now(timezone.utc).isoformat()
+    records = []
+    for item in items or []:
+        title = str(item.get("title", "")).strip()[:300]
+        url = str(item.get("url", "")).strip()[:1200]
+        publisher = str(item.get("publisher") or item.get("feed") or "Unknown source")[:160]
+        if not title:
+            continue
+        published = str(item.get("published", "")).strip()[:80] or None
+        key = hashlib.sha256((url or (publisher + "|" + title + "|" + str(published))).encode("utf-8")).hexdigest()
+        tags = market_event_tags(title, item.get("category", ""))
+        geography = "US+world" if any(x in title.lower() for x in ("iran", "venezuela", "china", "russia", "europe", "israel", "ukraine", "hormuz")) else "US"
+        records.append((key, title, publisher, str(item.get("category", "news"))[:40], published, url,
+                        geography, json.dumps(tags), json.dumps(item, ensure_ascii=False), fetched))
+    if not records:
+        return 0
+    with connect_db() as db:
+        db.executemany("""INSERT INTO market_event_archive
+            (event_key,title,publisher,category,published_at,url,geography,topic_tags,payload,fetched_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO UPDATE SET
+            title=excluded.title,publisher=excluded.publisher,category=excluded.category,
+            published_at=excluded.published_at,geography=excluded.geography,
+            topic_tags=excluded.topic_tags,payload=excluded.payload,fetched_at=excluded.fetched_at""", records)
+    return len(records)
+
+
+def get_research_dataset_status():
+    with connect_db() as db:
+        prices = db.execute("SELECT COUNT(*) AS rows,COUNT(DISTINCT ticker) AS tickers,MIN(trade_date) AS first_date,MAX(trade_date) AS last_date FROM daily_price_history").fetchone()
+        events = db.execute("SELECT COUNT(*) AS rows,MIN(published_at) AS first_date,MAX(published_at) AS last_date,COUNT(DISTINCT date(published_at)) AS active_days FROM market_event_archive").fetchone()
+        macro = db.execute("SELECT COUNT(*) AS rows,COUNT(DISTINCT series) AS series,MIN(observation_date) AS first_date,MAX(observation_date) AS last_date FROM macro_observation_history").fetchone()
+        model = db.execute("SELECT algorithm,training_rows,validation_rows,history_from,history_to,metrics,created_at FROM ml_training_runs ORDER BY id DESC LIMIT 1").fetchone()
+    return {"price_history": dict(prices), "event_archive": dict(events), "macro_history": dict(macro),
+            "latest_ml_run": ({**dict(model), "metrics": json.loads(model["metrics"])} if model else None),
+            "event_ml_status": "belum siap: arsip headline harian dimulai sejak aplikasi mengumpulkannya; belum ada 12 tahun label event yang sebanding",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "storage_note": "SQLite lokal persisten hanya pada server yang menyimpan file; runtime Vercel /tmp bersifat sementara tanpa database terkelola."}
+
+
+def get_daily_price_history(ticker, limit=3200):
+    ticker = str(ticker or "").strip().upper()
+    if not re.fullmatch(r"[A-Z][A-Z0-9.]{0,9}", ticker):
+        raise ValueError("Ticker tidak valid.")
+    limit = min(3200, max(1, int(limit)))
+    with connect_db() as db:
+        rows = db.execute("""SELECT trade_date,open,high,low,close,adj_close,volume,source
+            FROM daily_price_history WHERE ticker=? ORDER BY trade_date DESC LIMIT ?""", (ticker, limit)).fetchall()
+    data = [dict(row) for row in reversed(rows)]
+    return {"ticker": ticker, "rows": data, "sessions": len(data),
+            "from": data[0]["trade_date"] if data else None,
+            "to": data[-1]["trade_date"] if data else None,
+            "source": data[-1]["source"] if data else None}
 
 def get_watchlist():
     with connect_db() as db:
@@ -535,11 +653,13 @@ def compute_market_snapshot(ticker):
         raise RuntimeError("Library yfinance belum terpasang. Jalankan pip install -r requirements.txt.") from exc
     try:
         stock = yf.Ticker(ticker)
-        history = stock.history(period="2y", interval="1d", auto_adjust=True, timeout=25)
+        history_start = (datetime.now(timezone.utc).date() - __import__("datetime").timedelta(days=4383)).isoformat()
+        history = stock.history(start=history_start, interval="1d", auto_adjust=True, timeout=35)
     except Exception as exc:
         raise RuntimeError(f"Yahoo Finance tidak dapat mengambil data {ticker}: {exc}") from exc
     if history is None or history.empty or "Close" not in history:
         raise RuntimeError(f"Yahoo Finance belum mengembalikan riwayat harga untuk {ticker}.")
+    save_daily_price_history(ticker, history)
     close = history["Close"].dropna()
     high = history["High"].reindex(close.index).dropna()
     low = history["Low"].reindex(close.index).dropna()
@@ -1308,7 +1428,7 @@ def get_latest_macro_indicators(force=False):
     if not force and MACRO_CACHE["payload"] and now < MACRO_CACHE["expires"]:
         return MACRO_CACHE["payload"]
     series = ["CPIAUCNS", "UNRATE", "PAYEMS", "A191RL1Q225SBEA"]
-    query = urlencode({"id": ",".join(series), "cosd": "2023-01-01"})
+    query = urlencode({"id": ",".join(series), "cosd": "2015-01-01"})
     url = "https://fred.stlouisfed.org/graph/fredgraph.csv?" + query
     try:
         request = Request(url, headers={"User-Agent": "TobingviewMarketTerminal/1.0", "Accept": "text/csv"})
@@ -1325,6 +1445,15 @@ def get_latest_macro_indicators(force=False):
                 rows[key].append({"period": period, "value": value})
 
         indicators = []
+        macro_records = []
+        fetched_at = datetime.now(timezone.utc).isoformat()
+        for series_id, observations in rows.items():
+            macro_records.extend((series_id, item["period"], item["value"], fetched_at, "FRED") for item in observations)
+        if macro_records:
+            with connect_db() as db:
+                db.executemany("""INSERT INTO macro_observation_history(series,observation_date,value,fetched_at,source)
+                    VALUES(?,?,?,?,?) ON CONFLICT(series,observation_date) DO UPDATE SET
+                    value=excluded.value,fetched_at=excluded.fetched_at,source=excluded.source""", macro_records)
         cpi = rows["CPIAUCNS"]
         cpi_index = {item["period"][:7]: item["value"] for item in cpi}
         cpi_changes = []
@@ -1457,6 +1586,10 @@ def get_live_briefing(force=False):
     feeds = [
         ("Google News: politics and geopolitics", "politics",
          "https://news.google.com/rss/search?" + urlencode({"q": '(US politics OR geopolitics OR sanctions OR tariffs OR "White House" OR Congress OR Fed) (markets OR economy OR stocks OR policy)', "hl": "en-US", "gl": "US", "ceid": "US:en"})),
+        ("Google News: US stock market and companies", "markets",
+         "https://news.google.com/rss/search?" + urlencode({"q": '(US stock market OR S&P 500 OR Nasdaq OR earnings OR corporate guidance) (policy OR economy OR rates OR companies)', "hl": "en-US", "gl": "US", "ceid": "US:en"})),
+        ("Google News: global geopolitics and energy", "geopolitics",
+         "https://news.google.com/rss/search?" + urlencode({"q": '(world conflict OR sanctions OR shipping OR Strait of Hormuz OR Venezuela OR OPEC) (oil OR markets OR economy OR policy)', "hl": "en-US", "gl": "US", "ceid": "US:en"})),
         ("Google News: social actions and labor events", "social",
          "https://news.google.com/rss/search?" + urlencode({"q": '(US protests OR demonstrations OR strikes OR labor walkout OR social unrest OR political violence) (economy OR markets OR policy)', "hl": "en-US", "gl": "US", "ceid": "US:en"})),
     ]
@@ -1489,13 +1622,14 @@ def get_live_briefing(force=False):
         except Exception as exc:
             errors.append(feed_name + ": " + str(exc)[:180])
     selected = []
-    for category in ("official", "politics", "social"):
+    for category in ("official", "politics", "geopolitics", "markets", "social"):
         group = [item for item in items if item.get("category") == category]
         group.sort(key=lambda item: item.get("published", ""), reverse=True)
         selected.extend(group[:8])
     payload = {"items": selected, "fetched_at": datetime.now(timezone.utc).isoformat(),
                "sources": [{"name": name, "category": kind, "url": url} for name, kind, url in feeds],
                "errors": errors}
+    persist_market_events(selected)
     BRIEFING_CACHE.update({"expires": now + 600, "payload": payload})
     return payload
 
@@ -1605,10 +1739,10 @@ def get_market_scan_dataset(force=False):
     import yfinance as yf
     import pandas as pd
     symbols = [row["s"].split(":")[-1] for row in get_watchlist()]
-    # Three months supplies enough daily bars for EMA50, RSI14, MACD, and
-    # 20-session levels while keeping cold serverless scans comfortably short.
-    frame = yf.download(" ".join(symbols), period="3mo", interval="1d", auto_adjust=True,
-                        group_by="ticker", threads=12, progress=False, timeout=12)
+    # Pull a rolling 12-year daily panel for long-window analysis and model training.
+    history_start = (datetime.now(timezone.utc).date() - __import__("datetime").timedelta(days=4383)).isoformat()
+    frame = yf.download(" ".join(symbols), start=history_start, interval="1d", auto_adjust=True,
+                        group_by="ticker", threads=12, progress=False, timeout=35)
     if frame is None or frame.empty:
         raise RuntimeError("Yahoo Finance belum mengembalikan candle untuk pemindaian watchlist.")
     snapshots = []
@@ -1627,6 +1761,7 @@ def get_market_scan_dataset(force=False):
             close = bars["Close"].dropna().astype(float)
             if len(close) < 60:
                 continue
+            save_daily_price_history(symbol, bars)
             historical_bars[symbol] = bars
             volume = bars["Volume"].reindex(close.index).dropna().astype(float) if "Volume" in bars else pd.Series(dtype=float)
             ema20 = close.ewm(span=20, adjust=False).mean()
@@ -1670,6 +1805,20 @@ def get_market_scan_dataset(force=False):
     if not snapshots:
         raise RuntimeError("Data OHLC tersedia, tetapi belum cukup sesi untuk menghitung indikator watchlist.")
     model = fit_market_panel_model(historical_bars)
+    history_window = model.get("history_window", {})
+    if model.get("available"):
+        with connect_db() as db:
+            db.execute("""INSERT INTO ml_training_runs
+                (algorithm,training_rows,validation_rows,history_from,history_to,metrics,created_at)
+                VALUES(?,?,?,?,?,?,?)""", (model.get("algorithm", "Ridge regression"),
+                int(model.get("training_samples", 0)), int(model.get("validation_observations", 0)),
+                history_window.get("from"), history_window.get("to"),
+                json.dumps({"walk_forward_mae_pct": model.get("walk_forward_mae_pct"),
+                            "baseline_mae_pct": model.get("baseline_mae_pct"),
+                            "beats_baseline": model.get("beats_baseline"),
+                            "validation_sessions": model.get("validation_sessions")}),
+                datetime.now(timezone.utc).isoformat()))
+            db.execute("DELETE FROM ml_training_runs WHERE id NOT IN (SELECT id FROM ml_training_runs ORDER BY id DESC LIMIT 30)")
     predictions = {row["ticker"]: row for row in model.get("predictions", [])}
     for row in snapshots:
         prediction = predictions.get(row["ticker"], {})
@@ -1726,10 +1875,10 @@ def fit_market_panel_model(bars_by_ticker):
         return {"algorithm": "pooled ridge regression, next-session return", "available": False,
                 "training_samples": len(samples), "predictions": []}
     ordered_dates = sorted(all_dates)
-    validation_start = ordered_dates[max(1, len(ordered_dates) - 10)]
-    # Leave a one-session embargo: a training target must not overlap the first
-    # validation close when it represents the following session's return.
-    train_cutoff = ordered_dates[max(0, len(ordered_dates) - 11)]
+    validation_sessions = min(252, max(10, len(ordered_dates) // 5))
+    validation_start = ordered_dates[max(1, len(ordered_dates) - validation_sessions)]
+    # Leave a one-session embargo so the training target cannot overlap validation.
+    train_cutoff = ordered_dates[max(0, len(ordered_dates) - validation_sessions - 1)]
     train = [row for row in samples if row[0] < train_cutoff]
     validation = [row for row in samples if row[0] >= validation_start]
     def fit_predict(train_rows, test_x):
@@ -1751,6 +1900,8 @@ def fit_market_panel_model(bars_by_ticker):
                    for row, value in zip(latest_rows, full_predictions)]
     return {"algorithm": "pooled ridge regression, next-session log return; features: momentum, volatility, RSI, EMA distance, MACD, volume",
             "available": True, "training_samples": len(samples), "validation_observations": len(validation),
+            "validation_sessions": validation_sessions,
+            "history_window": {"from": min(str(row[0])[:10] for row in samples), "to": max(str(row[0])[:10] for row in samples)},
             "walk_forward_mae_pct": round(model_mae, 3) if model_mae is not None else None,
             "baseline_mae_pct": round(baseline_mae, 3) if baseline_mae is not None else None,
             "beats_baseline": bool(model_mae < baseline_mae) if model_mae is not None and baseline_mae is not None else None,
