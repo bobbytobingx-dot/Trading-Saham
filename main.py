@@ -1556,8 +1556,10 @@ def get_market_scan_dataset(force=False):
     import yfinance as yf
     import pandas as pd
     symbols = [row["s"].split(":")[-1] for row in get_watchlist()]
-    frame = yf.download(" ".join(symbols), period="1y", interval="1d", auto_adjust=True,
-                        group_by="ticker", threads=10, progress=False, timeout=14)
+    # Three months supplies enough daily bars for EMA50, RSI14, MACD, and
+    # 20-session levels while keeping cold serverless scans comfortably short.
+    frame = yf.download(" ".join(symbols), period="3mo", interval="1d", auto_adjust=True,
+                        group_by="ticker", threads=12, progress=False, timeout=12)
     if frame is None or frame.empty:
         raise RuntimeError("Yahoo Finance belum mengembalikan candle untuk pemindaian watchlist.")
     snapshots = []
