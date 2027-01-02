@@ -881,7 +881,7 @@ def request_model(messages):
     # A second serial request often outlives a Vercel function invocation.
     for candidate in candidates[:1]:
         fallback_models = [item for item in candidates if item != candidate]
-        payload_data = {"model": candidate, "temperature": 0.2, "max_tokens": 3200,
+        payload_data = {"model": candidate, "temperature": 0.2, "max_tokens": 1800,
                         "messages": messages}
         if fallback_models:
             payload_data["models"] = fallback_models
@@ -1745,15 +1745,57 @@ def ask_market_scan(question, timeframe):
         return "Data pemindaian pasar belum bisa dimuat: " + str(exc)[:180], "Data lokal | market scan"
     return build_market_scan_answer(scan["items"], [], None, scan.get("model"), question), "Data lokal | ML scan " + scan["as_of"]
 
+def is_market_policy_question(question):
+    q = question.lower()
+    policy_terms = ("trump", "white house", "kebijakan", "tarif", "bea masuk", "sanksi", "geopolitik",
+                    "kongres", "presiden", "executive order", "regulasi", "peraturan", "pajak",
+                    "government shutdown", "perang dagang", "trade war", "imigrasi", "federal reserve")
+    market_terms = ("saham", "investasi", "investor", "market", "pasar", "ekonomi", "sektor", "emiten", "bursa")
+    return any(term in q for term in policy_terms) and any(term in q for term in market_terms)
+
+
+def build_policy_fallback_answer(briefing, calendar, market_scan=None):
+    items = (briefing or {}).get("items", [])
+    relevant = [item for item in items if item.get("category") in ("official", "politics")][:5]
+    lines = ["Gemma sedang tidak merespons, jadi ini ringkasan lokal sementara untuk pertanyaan kebijakan dan pasar."]
+    if relevant:
+        lines.append("Sumber berita terbaru yang tersedia:")
+        for item in relevant:
+            lines.append(f"- {item.get('title', 'Judul tidak tersedia')} — {item.get('publisher', item.get('feed', 'penerbit tidak tersedia'))}; {item.get('published', 'waktu tidak tersedia')}; {item.get('url', '')}")
+    else:
+        lines.append("Feed berita kebijakan terbaru tidak tersedia pada permintaan ini, jadi saya tidak akan mengklaim kebijakan Trump tertentu baru saja ditandatangani atau berlaku.")
+    lines.extend([
+        "Untuk menilai dampak, bedakan proposal, perintah yang sudah ditandatangani, dan aturan yang sudah berlaku. Periksa tanggal efektif, sektor/perusahaan yang tercakup, pengecualian, serta kemungkinan respons dagang negara lain.",
+        "Dampak bersyarat: tarif bisa membantu produsen domestik tertentu, tetapi menekan perusahaan yang bergantung pada impor dan margin konsumen. Pemotongan pajak atau deregulasi mungkin mendukung laba sektor terkait, tetapi hasilnya tetap bergantung pada biaya modal, permintaan, dan valuasi. Satu headline sendiri belum cukup menjadi dasar entry.",
+    ])
+    if market_scan and market_scan.get("model", {}).get("available"):
+        model = market_scan["model"]
+        lines.append(f"Konteks ML watchlist tersimpan: estimasi lintas ticker untuk sesi berikutnya; walk-forward MAE {model.get('walk_forward_mae_pct')}% dibanding baseline {model.get('baseline_mae_pct')}%. Model teknikal ini bukan model kausal kebijakan dan tidak membuktikan kebijakan akan menggerakkan harga.")
+    if (calendar or {}).get("events"):
+        lines.append("Periksa agenda ekonomi/Fed terdekat di panel kalender sebelum mengaitkan pergerakan harian dengan kebijakan.")
+    lines.append("Headline adalah petunjuk untuk diteliti, bukan verifikasi hukum. Cocokkan dengan White House, Federal Register, atau regulator terkait, lalu lihat paparan pendapatan perusahaan.")
+    return "\n".join(lines)
+
+
 def ask_chat(symbol, timeframe, messages, client_context=None):
     latest_question = messages[-1]["content"]
     if is_broad_market_question(latest_question):
         return ask_market_scan(latest_question, timeframe)
+    policy_question = is_market_policy_question(latest_question)
     chosen_symbol = resolve_chat_symbol(symbol, latest_question)
     snapshot = None
     client_context = client_context if isinstance(client_context, dict) else {}
+    briefing = client_context.get("briefing") if isinstance(client_context.get("briefing"), dict) else BRIEFING_CACHE.get("payload") or {"items": []}
+    calendar = client_context.get("calendar") if isinstance(client_context.get("calendar"), dict) else ECON_CACHE.get("payload") or {"events": []}
+    with connect_db() as db:
+        known_tickers = [row["ticker"] for row in db.execute("SELECT ticker FROM watchlist").fetchall()]
+    explicit_ticker = bool(requested_scan_tickers(latest_question, known_tickers))
     supplied_snapshot = client_context.get("snapshot")
-    if isinstance(supplied_snapshot, dict) and str(supplied_snapshot.get("ticker", "")).upper() == chosen_symbol.split(":")[-1].upper():
+    if policy_question and not explicit_ticker:
+        # Don't block a broad policy question on a cold, two-year download for
+        # whichever ticker happens to be selected in the chart.
+        market = "Pertanyaan lintas pasar tentang kebijakan AS. Jangan membatasi jawaban ke ticker aktif. Gunakan berita dan kalender yang disertakan; gunakan ML hanya sebagai konteks teknikal, bukan dampak kausal kebijakan."
+    elif isinstance(supplied_snapshot, dict) and str(supplied_snapshot.get("ticker", "")).upper() == chosen_symbol.split(":")[-1].upper():
         snapshot = supplied_snapshot
         market = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
     else:
@@ -1769,21 +1811,30 @@ def ask_chat(symbol, timeframe, messages, client_context=None):
     if snapshot and asks_entry_exit:
         return build_entry_exit_answer(snapshot), "Data lokal | entry/exit bersyarat"
     today = datetime.now(timezone.utc).date().isoformat()
-    briefing = client_context.get("briefing") if isinstance(client_context.get("briefing"), dict) else BRIEFING_CACHE.get("payload") or {"items": []}
-    calendar = client_context.get("calendar") if isinstance(client_context.get("calendar"), dict) else ECON_CACHE.get("payload") or {"events": []}
     briefing_text = json.dumps(briefing.get("items", [])[:12], ensure_ascii=False, separators=(",", ":"))
     calendar_text = json.dumps(calendar.get("events", [])[:16], ensure_ascii=False, separators=(",", ":"))
+    cached_scan = MARKET_SCAN_CACHE.get("payload")
+    scan_is_recent = cached_scan and datetime.now(timezone.utc).timestamp() < MARKET_SCAN_CACHE.get("expires", 0)
+    ml_context = "Belum ada hasil ML watchlist di cache proses ini; jangan mengarang angka."
+    if scan_is_recent:
+        ml_context = json.dumps({"model": cached_scan.get("model", {}),
+                                 "top_tickers": [{"ticker": row.get("ticker"), "predicted_return_1d_pct": row.get("predicted_return_1d_pct"), "as_of": row.get("as_of")} for row in cached_scan.get("items", [])[:5]]},
+                                ensure_ascii=False, separators=(",", ":"))
     system = (SYSTEM_PROMPT + f"\nTanggal analisis UTC: {today}. Ticker untuk pertanyaan terakhir: {chosen_symbol}; timeframe chart: {timeframe}.\n"
               "Snapshot pasar otomatis khusus ticker tersebut:\n" + market +
               "\nBerita terbaru politik/geopolitik/pengumuman resmi (RSS, judul, penerbit, waktu dan URL; mungkin kosong):\n" + briefing_text +
               "\nGunakan hanya berita yang relevan, sebut sumber dan waktu; headline bukan bukti dampak harga.\n"
               "\nAgenda ekonomi resmi mendatang (tanggal, waktu ET, sumber):\n" + calendar_text +
+              "\nRingkasan ML watchlist yang mungkin tersedia (ridge next-session; validasi historis, bukan kausalitas):\n" + ml_context +
+              ("\nPertanyaan ini membahas kebijakan lintas pasar. Jawab inti pertanyaan secara langsung. Prioritaskan berita terbaru yang diberikan; bedakan proposal dari kebijakan yang berlaku; jelaskan sektor yang mungkin diuntungkan/dirugikan dengan rantai dampak dan ketidakpastian; lalu sebut data yang perlu dipantau. Jangan fokus ke ticker chart aktif kecuali disebut pengguna. Pisahkan analisis Gemma dari sinyal ML; ML teknikal tidak mengukur dampak sebab-akibat kebijakan.\n" if policy_question else "") +
               "\nSnapshot dapat berasal dari cache maksimal 15 menit. Jelaskan tanggal data dan sumbernya. "
               "Data historis percakapan mungkin membahas ticker lain; jangan gunakan data ticker lama sebagai data ticker saat ini. "
               "Widget TradingView tidak memberikan candle langsung; gunakan snapshot dan catatan pengguna saja.")
     try:
-        answer, model = request_model([{"role": "system", "content": system}, *messages])
+        answer, model = request_model([{"role": "system", "content": system}, *(messages[-4:] if policy_question else messages[-6:])])
     except RuntimeError as exc:
+        if policy_question:
+            return build_policy_fallback_answer(briefing, calendar, cached_scan), "Ringkasan lokal | OpenRouter sementara gagal"
         if snapshot is None:
             raise
         return build_data_analysis(snapshot, messages[-1]["content"]), "Data lokal"
