@@ -29,6 +29,15 @@ FREE_FALLBACKS = ["google/gemma-4-26b-a4b-it:free", "openrouter/free"]
 MAX_BODY = 24_000
 MARKET_CACHE_SECONDS = 900
 COMMODITY_CACHE = {}
+RESEARCH_ETFS = {
+    "SPY": "S&P 500", "QQQ": "Nasdaq-100", "IWM": "Russell 2000",
+    "VTI": "Total US market", "DIA": "Dow Jones 30", "XLK": "Technology",
+    "XLE": "Energy", "XLF": "Financials", "XLV": "Health care",
+    "XLI": "Industrials", "XLY": "Consumer discretionary", "XLP": "Consumer staples",
+    "XLC": "Communication services", "XLB": "Materials", "XLU": "Utilities",
+    "XLRE": "Real estate", "SMH": "Semiconductors", "SOXX": "Semiconductors",
+    "SCHD": "Dividend equity", "TLT": "Long Treasury bonds",
+}
 SYSTEM_PROMPT = """Anda adalah asisten analisis saham AS yang praktis. Jawab dalam Bahasa Indonesia yang jelas dan profesional.
 Anda menerima snapshot Yahoo Finance yang memiliki tanggal. Harga tersebut adalah penutupan terakhir yang tersedia dan mungkin tertunda, bukan otomatis harga live. Sebutkan tanggal data.
 Susun analisis praktis dari: price action dan struktur tren; momentum/volume; fundamental; katalis; manajemen risiko; lalu skenario bersyarat. Gunakan OHLC, swing, level, candle, rasio volume, EMA/SMA, RSI, MACD, ATR, serta volatilitas jika tersedia. Bedakan observasi dari interpretasi.
@@ -1657,6 +1666,14 @@ def is_broad_market_question(question):
     return has_discovery or has_market_trade_plan
 
 
+def is_investment_plan_question(question):
+    q = question.lower()
+    has_capital = bool(re.search(r"\$\s?\d|\d[\d.,]*\s?(?:usd|dolar|dollar)", q))
+    has_goal = any(term in q for term in ("target", "tujuan", "menjadi", "jadi", "rencana", "modal", "investasi"))
+    has_horizon = any(term in q for term in ("2027", "12 bulan", "satu tahun", "setahun", "akhir tahun"))
+    return has_capital and has_goal and has_horizon
+
+
 def requested_scan_tickers(question, available_tickers):
     # Only uppercase ticker-like tokens are treated as explicit symbols, so
     # ordinary words such as "low risk" do not accidentally match ticker LOW.
@@ -1738,7 +1755,7 @@ def get_market_scan_dataset(force=False):
         return cached
     import yfinance as yf
     import pandas as pd
-    symbols = [row["s"].split(":")[-1] for row in get_watchlist()]
+    symbols = list(dict.fromkeys([row["s"].split(":")[-1] for row in get_watchlist()] + list(RESEARCH_ETFS)))
     # Pull a rolling 12-year daily panel for long-window analysis and model training.
     history_start = (datetime.now(timezone.utc).date() - __import__("datetime").timedelta(days=4383)).isoformat()
     frame = yf.download(" ".join(symbols), start=history_start, interval="1d", auto_adjust=True,
@@ -1792,7 +1809,9 @@ def get_market_scan_dataset(force=False):
             ema20_last, ema50_last = round(float(ema20.iloc[-1]), 2), round(float(ema50.iloc[-1]), 2)
             checks = [ret5 > 0, latest > ema20_last, latest > ema50_last, hist > 0,
                       rsi_last is not None and 50 <= rsi_last <= 70]
-            snapshots.append({"ticker": symbol, "as_of": str(close.index[-1])[:10], "close": round(latest, 2),
+            snapshots.append({"ticker": symbol, "instrument_type": "ETF" if symbol in RESEARCH_ETFS else "equity",
+                              "sector_or_exposure": RESEARCH_ETFS.get(symbol), "history_sessions": len(close),
+                              "as_of": str(close.index[-1])[:10], "close": round(latest, 2),
                               "return_5d_pct": round(ret5, 2), "return_1m_pct": round(ret21, 2),
                               "ema20": ema20_last, "ema50": ema50_last, "rsi14": rsi_last,
                               "macd_histogram": hist,
@@ -1804,7 +1823,8 @@ def get_market_scan_dataset(force=False):
             continue
     if not snapshots:
         raise RuntimeError("Data OHLC tersedia, tetapi belum cukup sesi untuk menghitung indikator watchlist.")
-    model = fit_market_panel_model(historical_bars)
+    model = fit_market_panel_model(historical_bars, horizon_sessions=1)
+    investment_model = fit_market_panel_model(historical_bars, horizon_sessions=252)
     history_window = model.get("history_window", {})
     if model.get("available"):
         with connect_db() as db:
@@ -1820,9 +1840,13 @@ def get_market_scan_dataset(force=False):
                 datetime.now(timezone.utc).isoformat()))
             db.execute("DELETE FROM ml_training_runs WHERE id NOT IN (SELECT id FROM ml_training_runs ORDER BY id DESC LIMIT 30)")
     predictions = {row["ticker"]: row for row in model.get("predictions", [])}
+    annual_predictions = {row["ticker"]: row for row in investment_model.get("predictions", [])}
     for row in snapshots:
         prediction = predictions.get(row["ticker"], {})
         row.update({key: value for key, value in prediction.items() if key != "ticker"})
+        annual = annual_predictions.get(row["ticker"], {})
+        row["predicted_return_12m_pct"] = annual.get("predicted_return_pct")
+        row["predicted_close_12m"] = annual.get("predicted_close")
         atr = row.get("atr14")
         trigger = (row["resistance"] + 0.01) if row.get("resistance") is not None else None
         if trigger is not None and atr is not None:
@@ -1833,13 +1857,14 @@ def get_market_scan_dataset(force=False):
     snapshots.sort(key=lambda row: (row.get("predicted_return_1d_pct", -999), row["momentum_score"], row["return_5d_pct"]), reverse=True)
     payload = {"items": snapshots, "as_of": max(row["as_of"] for row in snapshots),
                "model": {key: value for key, value in model.items() if key != "predictions"},
+               "investment_model": {key: value for key, value in investment_model.items() if key != "predictions"},
                "updated_at": datetime.now(timezone.utc).isoformat()}
     MARKET_SCAN_CACHE.update({"expires": now + 300, "payload": payload})
     return payload
 
 
-def fit_market_panel_model(bars_by_ticker):
-    """One-session pooled ridge model with chronological walk-forward validation."""
+def fit_market_panel_model(bars_by_ticker, horizon_sessions=1):
+    """Pooled ridge return model with chronological validation and horizon embargo."""
     import numpy as np
     import pandas as pd
     samples, latest_rows, all_dates = [], [], set()
@@ -1861,7 +1886,7 @@ def fit_market_panel_model(bars_by_ticker):
                                  "vol20": returns.rolling(20).std(), "rsi": rsi / 100 - .5,
                                  "ema20_gap": close / ema20 - 1, "ema50_gap": close / ema50 - 1,
                                  "macd_pct": macd_hist / close, "volume_ratio": volume_ratio}, index=close.index)
-        target = log_close.shift(-1) - log_close
+        target = log_close.shift(-horizon_sessions) - log_close
         clean = pd.concat([features, target.rename("target")], axis=1).replace([np.inf, -np.inf], np.nan)
         for index, record in clean.iterrows():
             if record.notna().all():
@@ -1876,9 +1901,11 @@ def fit_market_panel_model(bars_by_ticker):
                 "training_samples": len(samples), "predictions": []}
     ordered_dates = sorted(all_dates)
     validation_sessions = min(252, max(10, len(ordered_dates) // 5))
-    validation_start = ordered_dates[max(1, len(ordered_dates) - validation_sessions)]
-    # Leave a one-session embargo so the training target cannot overlap validation.
-    train_cutoff = ordered_dates[max(0, len(ordered_dates) - validation_sessions - 1)]
+    validation_start_index = max(1, len(ordered_dates) - validation_sessions)
+    validation_start = ordered_dates[validation_start_index]
+    # Embargo every training label whose forward horizon could overlap validation.
+    train_cutoff_index = max(0, validation_start_index - horizon_sessions)
+    train_cutoff = ordered_dates[train_cutoff_index]
     train = [row for row in samples if row[0] < train_cutoff]
     validation = [row for row in samples if row[0] >= validation_start]
     def fit_predict(train_rows, test_x):
@@ -1895,17 +1922,74 @@ def fit_market_panel_model(bars_by_ticker):
     model_mae = float(np.mean(np.abs(predicted - actual)) * 100) if len(actual) else None
     baseline_mae = float(np.mean(np.abs(baseline_value - actual)) * 100) if len(actual) else None
     full_predictions = fit_predict(samples, np.vstack([row[2] for row in latest_rows]))
+    horizon_label = f"{horizon_sessions}d" if horizon_sessions != 252 else "12m"
     predictions = [{"ticker": row[0], "predicted_return_1d_pct": round((math.exp(float(value)) - 1) * 100, 3),
-                    "predicted_close_1d": round(row[3] * math.exp(float(value)), 2)}
+                    "predicted_close_1d": round(row[3] * math.exp(float(value)), 2),
+                    "predicted_return_pct": round((math.exp(float(value)) - 1) * 100, 3),
+                    "predicted_close": round(row[3] * math.exp(float(value)), 2),
+                    f"predicted_return_{horizon_label}_pct": round((math.exp(float(value)) - 1) * 100, 3),
+                    f"predicted_close_{horizon_label}": round(row[3] * math.exp(float(value)), 2)}
                    for row, value in zip(latest_rows, full_predictions)]
-    return {"algorithm": "pooled ridge regression, next-session log return; features: momentum, volatility, RSI, EMA distance, MACD, volume",
+    horizon_name = "next-session" if horizon_sessions == 1 else f"{horizon_sessions}-session"
+    return {"algorithm": f"pooled ridge regression, {horizon_name} log return; features: momentum, volatility, RSI, EMA distance, MACD, volume",
             "available": True, "training_samples": len(samples), "validation_observations": len(validation),
+            "horizon_sessions": horizon_sessions,
             "validation_sessions": validation_sessions,
             "history_window": {"from": min(str(row[0])[:10] for row in samples), "to": max(str(row[0])[:10] for row in samples)},
             "walk_forward_mae_pct": round(model_mae, 3) if model_mae is not None else None,
             "baseline_mae_pct": round(baseline_mae, 3) if baseline_mae is not None else None,
             "beats_baseline": bool(model_mae < baseline_mae) if model_mae is not None and baseline_mae is not None else None,
             "predictions": predictions}
+
+
+def build_investment_plan_answer(scan, question, briefing=None):
+    """Answer a capital/goal question with an explicit 12-month model audit."""
+    items = scan.get("items", [])
+    model = scan.get("investment_model", {})
+    as_of = scan.get("as_of", "tanggal tidak tersedia")
+    capital_match = re.search(r"\$\s*([\d,]+(?:\.\d+)?)", question)
+    goal_matches = re.findall(r"\$\s*([\d,]+(?:\.\d+)?)", question)
+    capital = float(goal_matches[0].replace(",", "")) if goal_matches else 1000.0
+    goal = float(goal_matches[1].replace(",", "")) if len(goal_matches) > 1 else 100000.0
+    multiple = goal / capital if capital else None
+    daily_rate = (multiple ** (1 / 252) - 1) * 100 if multiple and multiple > 0 else None
+    monthly_rate = (multiple ** (1 / 12) - 1) * 100 if multiple and multiple > 0 else None
+    lines = [f"Rencana yang Anda minta: modal ${capital:,.0f}, sasaran ${goal:,.0f} pada akhir 2027. Snapshot pasar yang dipakai berakhir {as_of}; angka bukan harga live."]
+    if multiple is not None:
+        lines.append(f"Matematika target: perlu tumbuh {multiple:.1f}x ({(multiple - 1) * 100:,.0f}% total). Dengan kira-kira 12 bulan, itu setara sekitar {monthly_rate:.1f}% majemuk per bulan atau {daily_rate:.2f}% per sesi bursa. Ini target ekstrem, bukan asumsi rencana yang wajar. Tidak ada saham atau ETF terdiversifikasi yang dapat diandalkan untuk menjanjikan hasil ini; mengejarnya biasanya berarti konsentrasi/leverage dan risiko kehilangan sebagian besar atau seluruh modal.")
+    if not model.get("available"):
+        lines.append("Model 12 bulan belum dapat dinilai: data bersih atau observasi validasi belum cukup. Saya tidak akan membuat daftar ticker seolah-olah model sudah mengujinya.")
+        return "\n\n".join(lines)
+    lines.append(f"Penyaringan model: pooled Ridge untuk return log 252 sesi, fitur momentum, volatilitas, RSI, jarak EMA, MACD, dan volume. Riwayat harga tersedia sekitar 12 tahun jika feed lengkap. Validasi kronologis: {model.get('validation_observations')} observasi, MAE {model.get('walk_forward_mae_pct')}% vs baseline historis {model.get('baseline_mae_pct')}%. {'Model mengalahkan baseline pada sampel validasi ini, tetapi hasil tetap belum menjamin masa depan.' if model.get('beats_baseline') else 'Model tidak mengalahkan baseline pada sampel validasi ini; rankingnya lemah dan bukan bukti keunggulan prediksi.'}")
+    def candidate_rows(kind):
+        eligible = [row for row in items if row.get("instrument_type") == kind and row.get("predicted_return_12m_pct") is not None]
+        return sorted(eligible, key=lambda row: row.get("predicted_return_12m_pct", -999), reverse=True)[:3]
+    etfs, equities = candidate_rows("ETF"), candidate_rows("equity")
+    for label, rows in (("ETF yang berada di peringkat atas model", etfs), ("Saham individual di peringkat atas model", equities)):
+        if not rows:
+            lines.append(label + ": tidak ada prediksi yang lolos ketersediaan data.")
+            continue
+        parts = []
+        for row in rows:
+            parts.append(f"{row['ticker']} ({row.get('sector_or_exposure') or 'saham'}, close ${row.get('close')}, estimasi model 12 bulan {row.get('predicted_return_12m_pct')}% / ${row.get('predicted_close_12m')}, data {row.get('history_sessions')} sesi)")
+        lines.append(label + ": " + "; ".join(parts) + ". Ini ranking keluaran model, bukan rekomendasi beli. Periksa biaya, diversifikasi, valuasi dan tesis perusahaan sebelum transaksi.")
+    recent = [item for item in (briefing or {}).get("items", [])[:12] if item.get("title")]
+    if recent:
+        lines.append("Konteks berita terkini yang dikumpulkan aplikasi: " + "; ".join(f"{item['title']} ({item.get('publisher', item.get('feed', 'sumber'))}, {item.get('published', 'waktu tidak tersedia')})" for item in recent[:5]) + ". Berita ini belum menjadi fitur training ML: arsip berita historis 12 tahun yang disejajarkan dengan tanggal pasar dan label dampaknya belum tersedia. Karena itu, jangan menganggap ranking model sudah memperhitungkan event terkini.")
+    else:
+        lines.append("Feed berita terkini tidak tersedia pada permintaan ini. Model harga di atas tidak memasukkan kebijakan atau berita sebagai fitur; event archive aplikasi mulai terisi sejak feed dijalankan dan belum punya 12 tahun label berita yang sepadan.")
+    lines.append("Untuk sasaran akhir 2027, pendekatan yang bisa dipertanggungjawabkan adalah memilih horizon dan batas kerugian terlebih dahulu, memakai ETF luas sebagai pembanding, lalu menguji tesis saham individual dengan data fundamental dan berita terverifikasi. Saya tidak akan membagi $1.000 ke posisi tertentu tanpa mengetahui toleransi kerugian, kebutuhan likuiditas, dan apakah Anda menerima risiko kehilangan modal.")
+    lines.append("Batas data: dataset harga Yahoo Finance adalah data harian yang disesuaikan dan dapat direvisi; ia bukan seluruh NYSE/Nasdaq, hanya watchlist aplikasi ditambah ETF acuan. Ini bukan model kausal event dan metrik validasi historis tidak menjamin performa live. Pada Vercel, SQLite di /tmp bersifat sementara; persistensi lintas deploy memerlukan database terkelola.")
+    return "\n\n".join(lines)
+
+
+def ask_investment_plan(question):
+    try:
+        scan = get_market_scan_dataset()
+    except Exception as exc:
+        return "Dataset US market belum berhasil dimuat: " + str(exc)[:180] + ". Model tidak akan mengisi harga atau ranking dengan angka contoh.", "Data lokal | investment ML belum tersedia"
+    briefing = BRIEFING_CACHE.get("payload") or {"items": []}
+    return build_investment_plan_answer(scan, question, briefing), "Data lokal | 12m pooled Ridge " + str(scan.get("as_of", ""))
 
 
 def ask_market_scan(question, timeframe):
@@ -2080,6 +2164,14 @@ def build_policy_fallback_answer(briefing, calendar, market_scan=None, model_err
 
 def ask_chat(symbol, timeframe, messages, client_context=None):
     latest_question = messages[-1]["content"]
+    client_context = client_context if isinstance(client_context, dict) else {}
+    if is_investment_plan_question(latest_question):
+        briefing = client_context.get("briefing") if isinstance(client_context.get("briefing"), dict) else BRIEFING_CACHE.get("payload") or {"items": []}
+        try:
+            scan = get_market_scan_dataset()
+            return build_investment_plan_answer(scan, latest_question, briefing), "Data lokal | 12m pooled Ridge " + str(scan.get("as_of", ""))
+        except Exception as exc:
+            return "Dataset US market belum berhasil dimuat: " + str(exc)[:180] + ". Model tidak akan mengisi harga atau ranking dengan angka contoh.", "Data lokal | investment ML belum tersedia"
     commodity_topic = detect_commodity_topic(latest_question)
     if commodity_topic is None and is_broad_market_question(latest_question):
         return ask_market_scan(latest_question, timeframe)
@@ -2087,7 +2179,6 @@ def ask_chat(symbol, timeframe, messages, client_context=None):
     chosen_symbol = resolve_chat_symbol(symbol, latest_question)
     snapshot = None
     commodity_snapshot = get_commodity_snapshot(commodity_topic) if commodity_topic else None
-    client_context = client_context if isinstance(client_context, dict) else {}
     briefing = client_context.get("briefing") if isinstance(client_context.get("briefing"), dict) else BRIEFING_CACHE.get("payload") or {"items": []}
     calendar = client_context.get("calendar") if isinstance(client_context.get("calendar"), dict) else ECON_CACHE.get("payload") or {"events": []}
     with connect_db() as db:
