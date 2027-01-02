@@ -1482,16 +1482,33 @@ def get_live_briefing(force=False):
 
 
 def is_broad_market_question(question):
-    q = question.lower()
-    cues = ("saham apa", "saham yang", "saham mana", "berpotensi naik", "potensi naik", "top stock",
-            "stock picks", "market scan", "scan market", "bandingkan saham", "watchlist", "market hari ini",
-            "pasar saham", "sektor apa", "apa yang naik", "us market", "in and out", "masuk dan keluar",
-            "entry dan exit", "entry exit", "saham mana yang cocok", "saham apa yang cocok")
-    if not any(cue in q for cue in cues):
-        return False
-    with connect_db() as db:
-        rows = db.execute("SELECT ticker FROM watchlist").fetchall()
-    return not any(re.search(r"(?<![A-Z0-9])" + re.escape(row["ticker"].upper()) + r"(?![A-Z0-9])", question.upper()) for row in rows)
+    q = re.sub(r"\s+", " ", question.lower()).strip()
+    # Route only explicit discovery/comparison requests to the expensive
+    # market-wide scan. Broad words like "saham apa" or "US market" alone
+    # also appear in educational and news questions and used to swallow them.
+    discovery_phrases = (
+        "saham apa yang", "saham apa saja", "saham mana yang", "saham mana saja",
+        "saham yang berpotensi", "saham berpotensi", "saham paling berpotensi",
+        "saham apa yg", "saham mana yg", "saham apa yg akan", "saham apa yang akan",
+        "top stocks", "top stock", "stock picks", "stocks to buy", "best stocks",
+        "market scan", "scan market", "screen saham", "bandingkan saham",
+        "bandingkan ticker", "watchlist mana", "ranking saham", "peringkat saham",
+        "market breadth", "apa yang naik di market", "saham yang akan naik",
+        "saham yg akan naik", "prediksi saham apa", "cari saham yang", "cari saham apa",
+    )
+    has_discovery = any(phrase in q for phrase in discovery_phrases)
+    has_market_trade_plan = (any(phrase in q for phrase in ("us market", "pasar saham", "market saham")) and
+                             any(phrase in q for phrase in ("in and out", "in/out", "masuk dan keluar",
+                                                            "entry dan exit", "entry exit", "entry/exit",
+                                                            "entry and exit", "buy and sell")))
+    return has_discovery or has_market_trade_plan
+
+
+def requested_scan_tickers(question, available_tickers):
+    # Only uppercase ticker-like tokens are treated as explicit symbols, so
+    # ordinary words such as "low risk" do not accidentally match ticker LOW.
+    explicit = {token for token in re.findall(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9.]{0,5}(?![A-Za-z0-9])", question)}
+    return [ticker for ticker in available_tickers if ticker.upper() in explicit]
 
 
 def compact_scan_item(snapshot):
@@ -1531,7 +1548,12 @@ def build_market_scan_answer(items, errors, briefing=None, model=None, question=
     scored = sorted(items, key=lambda row: (row.get("predicted_return_1d_pct", -999),
                                             row.get("momentum_score", 0), row.get("return_5d_pct", -999)), reverse=True)
     date_note = f" Permintaan tanggal {requested_date.group(0)}; horizon model tetap satu sesi dari tanggal snapshot, jadi cocokkan tanggal target dengan kalender bursa AS." if requested_date else ""
-    lines = [f"Pemindaian US market untuk sesi berikutnya berdasarkan {len(items)} ticker watchlist.{date_note} Kandidat diurutkan memakai pooled Ridge ML untuk estimasi return 1 sesi, dengan indikator teknikal sebagai konteks. Ini estimasi model, bukan kepastian atau instruksi transaksi."]
+    explicit_tickers = requested_scan_tickers(question, [row["ticker"] for row in items]) if question else []
+    if explicit_tickers:
+        items = [row for row in items if row["ticker"] in explicit_tickers]
+        scored = sorted(items, key=lambda row: (row.get("predicted_return_1d_pct", -999), row.get("momentum_score", 0)), reverse=True)
+    subject = "ticker yang diminta (" + ", ".join(explicit_tickers) + ")" if explicit_tickers else "ticker watchlist"
+    lines = [f"Pemindaian US market untuk sesi berikutnya pada {len(items)} {subject}.{date_note} Kandidat diurutkan memakai pooled Ridge ML untuk estimasi return 1 sesi, dengan indikator teknikal sebagai konteks. Ini estimasi model, bukan kepastian atau instruksi transaksi."]
     if model.get("available"):
         lines.append(f"Model: {model.get('algorithm')}. Data latih {model.get('training_samples')} observasi lintas ticker; walk-forward MAE {model.get('walk_forward_mae_pct')}% vs baseline rata-rata {model.get('baseline_mae_pct')}% ({'lebih rendah' if model.get('beats_baseline') else 'tidak lebih rendah'} dari baseline). MAE adalah error historis rata-rata, bukan peluang benar.")
     else:
