@@ -43,7 +43,23 @@ Baseline statistik berasal dari drift dan volatilitas harian historis. Sajikan r
 Bedakan harga historis, indikator, fundamental, headline, konsensus target analis, dan baseline statistik. Jangan menyebut target analis sebagai prediksi Anda. Jangan mengarang data yang tidak ada di snapshot.
 Jika snapshot gagal dimuat, jelaskan kegagalan itu secara ringkas. Tetap jawab konsep umum jika sesuai.
 Jangan menjanjikan profit atau memberi instruksi beli/jual personal. Bantu pengguna menilai bukti, risiko, horizon, dan data berikutnya yang perlu dipantau.
-Tulis teks biasa tanpa Markdown, asterisk, atau judul dekoratif. Gunakan paragraf ringkas dan daftar bernomor bila membantu."""
+Jawab pertanyaan terakhir secara langsung. Gunakan hanya bagian yang relevan; jangan menyalin kerangka analisis generik atau mengulang data panjang yang tidak diminta. Jika perlu struktur, gunakan paling banyak 3–5 label bagian sederhana seperti "Ringkasan", "Data", "Risiko", dan "Yang dipantau". Tulis teks biasa tanpa Markdown: jangan gunakan # untuk heading, garis pemisah, atau asterisk. Gunakan paragraf pendek dan daftar bernomor/bullet seperlunya. Jika data ticker tertentu tidak ada, sebutkan ticker yang kurang dan tetap jawab bagian konseptual yang bisa dijawab."""
+
+
+def format_assistant_response(text):
+    """Normalize model formatting so Markdown heading syntax never leaks into chat."""
+    normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = []
+    for raw_line in normalized.split("\n"):
+        line = raw_line.strip()
+        if re.fullmatch(r"(?:-{3,}|_{3,}|\*{3,})", line):
+            continue
+        line = re.sub(r"^#{1,6}\s*", "", line)
+        line = re.sub(r"^[-*+]\s+", "• ", line)
+        line = line.replace("**", "")
+        line = re.sub(r"__([^_]+)__", r"\1", line)
+        lines.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 DEFAULT_WATCHLIST = [
     ("NASDAQ:AAPL", "AAPL", "Apple Inc.", "—", "—", 1),
@@ -1041,7 +1057,7 @@ def ask_openrouter(symbol, timeframe, context, pine):
     if snapshot and any(marker in answer.lower() for marker in ("tidak mungkin", "tidak dapat menentukan", "tidak dapat memberikan", "hanya mencakup beberapa hari", "cannot determine")):
         answer = build_data_analysis(snapshot, context)
         model += " (analisis berbasis dataset)"
-    return answer, model
+    return format_assistant_response(answer), model
 
 def resolve_chat_symbol(active_symbol, latest_question):
     question = latest_question.upper()
@@ -1850,10 +1866,10 @@ def ask_chat(symbol, timeframe, messages, client_context=None):
         answer, model = request_model([{"role": "system", "content": system}, *(messages[-4:] if policy_question else messages[-6:])])
     except RuntimeError as exc:
         if policy_question:
-            return build_policy_fallback_answer(briefing, calendar, cached_scan, exc), "Ringkasan lokal | OpenRouter sementara gagal"
+            return format_assistant_response(build_policy_fallback_answer(briefing, calendar, cached_scan, exc)), "Ringkasan lokal | OpenRouter sementara gagal"
         if snapshot is None:
             raise
-        return build_data_analysis(snapshot, messages[-1]["content"]), "Data lokal"
+        return format_assistant_response(build_data_analysis(snapshot, messages[-1]["content"])), "Data lokal"
     refusal_markers = ("tidak mungkin", "tidak dapat menentukan", "tidak dapat memberikan", "tidak bisa menentukan",
                        "tidak memiliki informasi", "hanya mencakup beberapa hari", "cannot determine", "not possible",
                        "tidak bisa memprediksi")
@@ -1869,7 +1885,7 @@ def ask_chat(symbol, timeframe, messages, client_context=None):
         elif asks_entry_exit:
             answer = build_entry_exit_answer(snapshot)
             model += " (hitungan berbasis dataset)"
-    return answer, model
+    return format_assistant_response(answer), model
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlsplit(self.path)
