@@ -116,6 +116,7 @@ DEFAULT_WATCHLIST = [
 
 DEFAULT_SYMBOL_BY_TICKER = {ticker: symbol for symbol, ticker, *_ in DEFAULT_WATCHLIST}
 WATCHLIST_QUOTE_CACHE = {"expires": 0, "payload": None}
+MARKET_SCAN_CACHE = {"expires": 0, "payload": None}
 
 def market_symbol_for_ticker(ticker):
     ticker = str(ticker or "").strip().upper()
@@ -152,6 +153,10 @@ def init_db():
 
 def get_watchlist():
     with connect_db() as db:
+        now = datetime.now(timezone.utc).isoformat()
+        db.executemany("""INSERT OR IGNORE INTO watchlist
+            (symbol,ticker,name,quote,change,up,is_default,created_at)
+            VALUES (?,?,?,?,?,?,1,?)""", [(*row, now) for row in DEFAULT_WATCHLIST])
         rows = db.execute("SELECT * FROM watchlist ORDER BY is_default DESC, created_at, ticker").fetchall()
     return [{"s": r["symbol"], "t": r["ticker"], "n": r["name"],
              "q": "—" if r["is_default"] else r["quote"],
@@ -1531,7 +1536,7 @@ def build_market_scan_answer(items, errors, briefing=None):
         scored.append((score, row))
     scored.sort(key=lambda item: (item[0], item[1].get("return_5d_pct") or -999), reverse=True)
     lines = ["Pemindaian watchlist lokal | ticker diperingkat dari data teknikal terbaru yang tersedia. Ini kandidat untuk diteliti, bukan sinyal beli."]
-    for score, row in scored:
+    for score, row in scored[:8]:
         lines.append(f"{row['ticker']} | close {row.get('close')} USD per {row.get('as_of')} | return 5 sesi {row.get('return_5d_pct')}% | RSI14 {row.get('rsi14')} | MACD hist {row.get('macd_histogram')} | close vs EMA20/50 {row.get('close')}/{row.get('ema20')}/{row.get('ema50')} | skor momentum {score}/5 | status aturan {row.get('signal')} | support/resistance {row.get('support')}/{row.get('resistance')}.")
     if errors:
         lines.append("Sebagian ticker gagal diambil: " + "; ".join(errors) + ".")
@@ -1539,21 +1544,22 @@ def build_market_scan_answer(items, errors, briefing=None):
         recent = briefing.get("items", [])[:4]
         if recent:
             lines.append("Headline terbaru untuk konteks: " + "; ".join(item.get("title", "") + " (" + item.get("publisher", "sumber") + ", " + item.get("published", "waktu tidak tersedia") + ")" for item in recent) + ".")
-    lines.append("Skor hanya heuristik: return 5 sesi positif, harga di atas EMA20/EMA50, MACD histogram positif, RSI 50-70. Periksa katalis, likuiditas, valuasi, dan risiko sebelum keputusan; sampel ini tidak memprediksi hasil.")
+    lines.append(f"Menampilkan {min(8, len(scored))} kandidat teratas dari {len(scored)} ticker yang dipindai per tanggal data pada baris masing-masing. Skor hanya heuristik: return 5 sesi positif, harga di atas EMA20/EMA50, MACD histogram positif, RSI 50-70. Ini bukan prediksi tanggal 4 Januari atau instruksi beli; periksa katalis, likuiditas, valuasi, dan risiko.")
     return "\n\n".join(lines)
 
 
-def ask_market_scan(question, timeframe):
-    try:
-        import yfinance as yf
-        import pandas as pd
-        symbols = [row["s"].split(":")[-1] for row in get_watchlist()]
-        frame = yf.download(" ".join(symbols), period="1y", interval="1d", auto_adjust=True,
-                            group_by="ticker", threads=10, progress=False, timeout=20)
-    except Exception as exc:
-        return "Data OHLC watchlist gagal dimuat dari Yahoo Finance: " + str(exc)[:180], "Data lokal | market scan"
+def get_market_scan_dataset(force=False):
+    now = datetime.now(timezone.utc).timestamp()
+    cached = MARKET_SCAN_CACHE.get("payload")
+    if not force and cached and now < MARKET_SCAN_CACHE.get("expires", 0):
+        return cached
+    import yfinance as yf
+    import pandas as pd
+    symbols = [row["s"].split(":")[-1] for row in get_watchlist()]
+    frame = yf.download(" ".join(symbols), period="1y", interval="1d", auto_adjust=True,
+                        group_by="ticker", threads=10, progress=False, timeout=14)
     if frame is None or frame.empty:
-        return "Yahoo Finance belum mengembalikan candle untuk pemindaian watchlist. Coba lagi sebentar.", "Data lokal | market scan"
+        raise RuntimeError("Yahoo Finance belum mengembalikan candle untuk pemindaian watchlist.")
     snapshots = []
     for symbol in symbols:
         try:
@@ -1575,51 +1581,45 @@ def ask_market_scan(question, timeframe):
             delta = close.diff()
             gains = delta.clip(lower=0).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
             losses = -delta.clip(upper=0).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
-            rs = gains / losses.replace(0, float("nan"))
-            rsi = 100 - 100 / (1 + rs)
-            fast = close.ewm(span=12, adjust=False).mean()
-            slow = close.ewm(span=26, adjust=False).mean()
-            macd = fast - slow
+            rsi = 100 - 100 / (1 + gains / losses.replace(0, float("nan")))
+            macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
             signal = macd.ewm(span=9, adjust=False).mean()
             latest = float(close.iloc[-1])
             ret5 = (latest / float(close.iloc[-6]) - 1) * 100
             ret21 = (latest / float(close.iloc[-22]) - 1) * 100
             avg_volume = float(volume.tail(21).mean()) if len(volume) >= 21 else None
             volume_ratio = float(volume.iloc[-1]) / avg_volume if avg_volume else None
-            values = {"ticker": symbol, "as_of": str(close.index[-1])[:10], "close": round(latest, 2),
-                      "return_5d_pct": round(ret5, 2), "return_1m_pct": round(ret21, 2),
-                      "ema20": round(float(ema20.iloc[-1]), 2), "ema50": round(float(ema50.iloc[-1]), 2),
-                      "rsi14": round(float(rsi.iloc[-1]), 1) if pd.notna(rsi.iloc[-1]) else None,
-                      "macd_histogram": round(float(macd.iloc[-1] - signal.iloc[-1]), 3),
-                      "volume_vs_20d": round(volume_ratio, 2) if volume_ratio is not None else None,
-                      "support_20d": round(float(bars["Low"].reindex(close.index).tail(20).min()), 2) if "Low" in bars else None,
-                      "resistance_20d": round(float(bars["High"].reindex(close.index).tail(20).max()), 2) if "High" in bars else None}
-            values["support"] = values["support_20d"]
-            values["resistance"] = values["resistance_20d"]
-            values["signal"] = "NO ENTRY SIGNAL" if latest <= values["resistance_20d"] else "BREAKOUT WATCH"
-            checks = [ret5 > 0, latest > values["ema20"], latest > values["ema50"], values["macd_histogram"] > 0,
-                      values["rsi14"] is not None and 50 <= values["rsi14"] <= 70]
-            values["momentum_score"] = sum(checks)
-            snapshots.append(values)
+            support = round(float(bars["Low"].reindex(close.index).tail(20).min()), 2) if "Low" in bars else None
+            resistance = round(float(bars["High"].reindex(close.index).tail(20).max()), 2) if "High" in bars else None
+            rsi_last = round(float(rsi.iloc[-1]), 1) if pd.notna(rsi.iloc[-1]) else None
+            hist = round(float(macd.iloc[-1] - signal.iloc[-1]), 3)
+            ema20_last, ema50_last = round(float(ema20.iloc[-1]), 2), round(float(ema50.iloc[-1]), 2)
+            checks = [ret5 > 0, latest > ema20_last, latest > ema50_last, hist > 0,
+                      rsi_last is not None and 50 <= rsi_last <= 70]
+            snapshots.append({"ticker": symbol, "as_of": str(close.index[-1])[:10], "close": round(latest, 2),
+                              "return_5d_pct": round(ret5, 2), "return_1m_pct": round(ret21, 2),
+                              "ema20": ema20_last, "ema50": ema50_last, "rsi14": rsi_last,
+                              "macd_histogram": hist,
+                              "volume_vs_20d": round(volume_ratio, 2) if volume_ratio is not None else None,
+                              "support": support, "resistance": resistance, "momentum_score": sum(checks),
+                              "signal": "NO ENTRY SIGNAL" if resistance is None or latest <= resistance else "BREAKOUT WATCH"})
         except Exception:
             continue
     if not snapshots:
-        return "Data OHLC tersedia, tetapi belum cukup sesi untuk menghitung indikator watchlist.", "Data lokal | market scan"
+        raise RuntimeError("Data OHLC tersedia, tetapi belum cukup sesi untuk menghitung indikator watchlist.")
     snapshots.sort(key=lambda row: (row["momentum_score"], row["return_5d_pct"]), reverse=True)
-    briefing = BRIEFING_CACHE.get("payload") or {"items": []}
-    headlines = [{"title": item.get("title"), "publisher": item.get("publisher"), "published": item.get("published")}
-                 for item in briefing.get("items", [])[:8]]
-    prompt = ("Mode pemindaian pasar umum. Bandingkan dataset OHLC dan indikator terbaru berikut. Pilih paling banyak 5 kandidat relatif menarik; jelaskan momentum, harga/tanggal snapshot, support/resistance, volume bila tersedia, kondisi pembatal, dan risiko. Dataset ini bukan probabilitas dan bukan instruksi beli. Jangan sebut ticker di luar dataset. Headline hanya konteks, bukan bukti dampak harga.\n"
-              + json.dumps(snapshots[:66], ensure_ascii=False, separators=(",", ":"))
-              + "\nHeadline aktual yang sudah ada di cache (boleh kosong): "
-              + json.dumps(headlines, ensure_ascii=False, separators=(",", ":"))
-              + "\nPertanyaan: " + question + "\nTimeframe: " + timeframe)
-    try:
-        answer, model = request_model([{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}])
-        return answer, model + " | market scan"
-    except RuntimeError:
-        return build_market_scan_answer(snapshots, [], briefing), "Data lokal | market scan"
+    payload = {"items": snapshots, "as_of": max(row["as_of"] for row in snapshots),
+               "updated_at": datetime.now(timezone.utc).isoformat()}
+    MARKET_SCAN_CACHE.update({"expires": now + 300, "payload": payload})
+    return payload
 
+
+def ask_market_scan(question, timeframe):
+    try:
+        scan = get_market_scan_dataset()
+    except Exception as exc:
+        return "Data pemindaian pasar belum bisa dimuat: " + str(exc)[:180], "Data lokal | market scan"
+    return build_market_scan_answer(scan["items"], [], None), "Data lokal | scan " + scan["as_of"]
 
 def ask_chat(symbol, timeframe, messages, client_context=None):
     latest_question = messages[-1]["content"]
